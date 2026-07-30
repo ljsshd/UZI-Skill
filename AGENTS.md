@@ -4,6 +4,18 @@
 
 ---
 
+## ETF 原生分析改造文档
+
+涉及 ETF 证券路由、原生 ETF 数据模型、评分、报告或持仓穿透改造时，必须先完整阅读：
+
+```text
+docs/ETF-NATIVE-ANALYSIS-REFACTOR-GUIDE.md
+```
+
+该文档区分“当前已实现能力”和“未来目标设计”。当前 ETF 功能仍是持仓批量个股分析，不能把目标设计当作已落地功能。
+
+---
+
 ## 🗺️ Repository Layout & Entrypoints (v3.2.0)
 
 **绝对路径约定 —— 不要自己瞎猜** · 避免 "scripts/run.py 缺失" 这类误解：

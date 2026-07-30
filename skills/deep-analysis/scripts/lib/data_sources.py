@@ -8,7 +8,6 @@ Install: pip install akshare yfinance pandas requests
 from __future__ import annotations
 
 import os
-import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -22,6 +21,7 @@ from .cache import (
     TTL_STATIC,
 )
 from .market_router import Market, TickerInfo, parse_ticker
+from .rate_control import sleep as _sleep
 
 try:
     import akshare as ak
@@ -127,7 +127,7 @@ def _retry(fn, attempts: int = 3, sleep: float = 0.8):
             return fn()
         except Exception as e:
             last_err = e
-            time.sleep(sleep * (i + 1))
+            _sleep(sleep * (i + 1))
     raise last_err
 
 
@@ -1109,8 +1109,7 @@ def _yahoo_v8_chart(symbol: str, range_: str = "2y") -> list[dict]:
     try:
         r = requests.get(url, headers=headers, timeout=15)
         if r.status_code == 429:
-            import time as _time
-            _time.sleep(2)
+            _sleep(2)
             r = requests.get(url, headers=headers, timeout=15)
         if r.status_code != 200:
             return []

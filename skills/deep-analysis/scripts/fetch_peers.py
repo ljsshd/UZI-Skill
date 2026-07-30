@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 
 import akshare as ak  # type: ignore
 from lib import data_sources as ds
 from lib.market_router import parse_ticker
+from lib.rate_control import sleep
 
 
 def _float(v, default=0.0):
@@ -149,7 +149,7 @@ def main(ticker: str) -> dict:
         # ─── Tier 2: 重试一次（网络抖动） ───
         if not peer_table:
             try:
-                time.sleep(2.5)
+                sleep(2.5)
                 df = ak.stock_board_industry_cons_em(symbol=industry)
                 if df is not None and not df.empty:
                     peers_raw, peer_table, peer_comparison = _parse_peer_df(df, ti.code)
