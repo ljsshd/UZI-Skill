@@ -23,9 +23,10 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Callable
+
+from .rate_control import sleep
 
 # ─── 配置 ─────────────────────────────────────────────────────────
 
@@ -217,7 +218,7 @@ def fetch_url(url: str, wait_for: str | None = None, timeout: int = DEFAULT_TIME
         return None
 
     # 随机 0.5-1.5s sleep（简单反爬风控）
-    time.sleep(0.5 + (os.urandom(1)[0] % 100) / 100)
+    sleep(0.5 + (os.urandom(1)[0] % 100) / 100)
 
     try:
         with sync_playwright() as p:

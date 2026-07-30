@@ -25,7 +25,6 @@
 import json
 import re
 import sys
-import time
 import urllib.parse
 from typing import Any
 
@@ -33,6 +32,7 @@ import requests  # type: ignore
 
 from lib.cache import cached
 from lib.market_router import parse_ticker
+from lib.rate_control import sleep
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -235,9 +235,9 @@ def main(ticker: str) -> dict:
     xq = xq_result.get("cubes", []) if isinstance(xq_result, dict) else []
     xq_meta = xq_result.get("meta", {}) if isinstance(xq_result, dict) else {}
 
-    time.sleep(0.5)
+    sleep(0.5)
     tgb = cached(ti.full, f"tgb__{ti.code}", lambda: fetch_tgb_mentions(ti), ttl=12 * 3600)
-    time.sleep(0.5)
+    sleep(0.5)
     ths = cached(ti.full, f"ths_simu__{ti.code}", lambda: fetch_ths_simu(ti), ttl=12 * 3600)
     dps = fetch_dpswang(ti)
 

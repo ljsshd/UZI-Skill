@@ -23,10 +23,10 @@ All requests go through `lib.cache.cached` with a 30-minute TTL to cap spend.
 from __future__ import annotations
 
 import os
-import time
 from typing import Any, Optional
 
 from .cache import cached
+from .rate_control import sleep
 
 try:
     import requests
@@ -55,12 +55,12 @@ def _post(url: str, body: dict, api_key: str, timeout: int = 30, attempts: int =
                 # 401/403: don't retry, key issue
                 if r.status_code in (401, 403):
                     break
-                time.sleep(1.0 * (i + 1))
+                sleep(1.0 * (i + 1))
                 continue
             return r.json()
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:200]}"
-            time.sleep(1.0 * (i + 1))
+            sleep(1.0 * (i + 1))
     return {"error": last_err or "unknown"}
 
 
