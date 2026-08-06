@@ -65,13 +65,14 @@ def test_detect_proxy_ignores_lowercase_off():
 def test_run_preflight_writes_cache_json():
     from lib.network_preflight import run_preflight
     _reset_env()
-    # mock _probe so network tests don't hit real net
+    # mock _dual_probe so network tests don't hit real net
     from lib import network_preflight as np
 
-    def fake_probe(domain, port=443, timeout=3.0):
-        return np.DomainCheck(domain=domain, group="", reachable=True, latency_ms=5)
+    def fake_probe(domain, proxy_url=None, timeout=5.0):
+        return np.DomainCheck(domain=domain, group="", reachable=True,
+                              latency_ms=5, route="direct")
 
-    with patch.object(np, "_probe", side_effect=fake_probe):
+    with patch.object(np, "_dual_probe", side_effect=fake_probe):
         prof = run_preflight(verbose=False)
 
     assert prof.domestic_ok
@@ -123,13 +124,13 @@ def test_get_network_profile_uses_cache():
     }
     cache.write_text(json.dumps(fresh_data), encoding="utf-8")
 
-    # Mock _probe so we can detect if run_preflight re-runs
+    # Mock _dual_probe so we can detect if run_preflight re-runs
     probe_called = {"flag": False}
     def fake_probe(*a, **k):
         probe_called["flag"] = True
-        return np.DomainCheck(domain="x", group="", reachable=True, latency_ms=1)
+        return np.DomainCheck(domain="x", group="", reachable=True, latency_ms=1, route="direct")
 
-    with patch.object(np, "_probe", side_effect=fake_probe):
+    with patch.object(np, "_dual_probe", side_effect=fake_probe):
         prof = np.get_network_profile(max_age_sec=3600)
 
     assert prof.recommendation == "stale test"  # 从 cache 读
@@ -148,9 +149,9 @@ def test_get_network_profile_reprobes_when_stale():
     probe_called = {"count": 0}
     def fake_probe(*a, **k):
         probe_called["count"] += 1
-        return np.DomainCheck(domain="x", group="", reachable=True, latency_ms=1)
+        return np.DomainCheck(domain="x", group="", reachable=True, latency_ms=1, route="direct")
 
-    with patch.object(np, "_probe", side_effect=fake_probe):
+    with patch.object(np, "_dual_probe", side_effect=fake_probe):
         np.get_network_profile(max_age_sec=60)
 
     assert probe_called["count"] > 0  # 触发了 re-probe
