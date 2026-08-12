@@ -25,6 +25,7 @@ from typing import Any
 
 from .fetchers.registry import FETCHER_REGISTRY, get_fetcher
 from .schema import DimResult, Quality
+from .collection_dashboard import CollectionDashboard
 
 
 # 依赖 0_basic.industry 的 dim · 必须在 wave 3
@@ -64,9 +65,14 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
     out: dict[str, Any] = {}
     raw_previous = raw_previous or {}
 
+    # v2.17 · 采集看板
+    dash = CollectionDashboard(dim_keys=list(FETCHER_REGISTRY.keys()))
+
     # Wave 1 · 0_basic 必须先跑
+    dash.mark_running("0_basic")
     basic_dim = raw_previous.get("dimensions", {}).get("0_basic")
     if basic_dim and _is_resume_valid(basic_dim):
+        dash.mark_cached("0_basic")
         print("  [pipeline] 0_basic · resume cache")
         out["0_basic"] = basic_dim
     else:
@@ -78,8 +84,10 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
         # 写顶层溢出字段
         for k, v in result.top_level_fields.items():
             out[k] = v
-        print(f" · {result.quality.value} ({time.time()-t_w1:.1f}s)")
-
+        elapsed = time.time() - t_w1
+        dash.mark_ok("0_basic", elapsed,
+                     _extract_summary(result, "0_basic"),
+                     result.quality.value)
     basic_data = out["0_basic"].get("data") or {}
 
     # Wave 2 · 非依赖型 fetcher 并发
@@ -87,26 +95,32 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
                     if d not in DEPENDENT_DIMS and d != "0_basic"]
     print(f"  [pipeline] wave 2 · {len(non_dep_dims)} fetcher (max_workers={max_workers})")
 
-    def _run(dim_key: str) -> tuple[str, dict, dict]:
+    def _run(dim_key: str) -> tuple[str, dict, dict, float, str, str]:
+        # 返回增加 elapsed, quality, summary
         # 检查 resume
+        dash.mark_running(dim_key)
+        t_dim = time.time()
         cached = raw_previous.get("dimensions", {}).get(dim_key)
         if cached and _is_resume_valid(cached):
-            return dim_key, cached, {}
+            dash.mark_cached(dim_key)
+            return dim_key, cached, {}, 0.0, "cached", ""
         fetcher = get_fetcher(dim_key)
         if not fetcher:
-            return dim_key, DimResult.empty(dim_key).to_dict(), {}
+            dash.mark_fail(dim_key, 0.0, "未注册")
+            return dim_key, DimResult.empty(dim_key).to_dict(), {}, 0.0, "missing", ""
         # v3.0.0 · mini_racer fetcher 必须串行（V8 isolate 非 thread-safe · 跟 legacy 一致）
         legacy_mod = getattr(fetcher, "_legacy_module", "")
         if legacy_mod in _MINI_RACER_LEGACY_MODULES:
-            # v3.3.4 · issue #61 · UZI_DISABLE_MINI_RACER=1 时跳过这 3 个 fetcher
-            # 即使串行化 · macOS Python 3.12/3.13 仍可能 V8 SIGTRAP · 给用户 escape hatch
             if os.environ.get("UZI_DISABLE_MINI_RACER") == "1":
-                return dim_key, DimResult.empty(dim_key).to_dict(), {}
+                dash.mark_fail(dim_key, 0.0, "mini_racer disabled")
+                return dim_key, DimResult.empty(dim_key).to_dict(), {}, 0.0, "skipped", ""
             with _MINI_RACER_LOCK:
                 result = fetcher.fetch(ticker)
         else:
             result = fetcher.fetch(ticker)
-        return dim_key, result.to_dict(), result.top_level_fields
+        elapsed = time.time() - t_dim
+        summary = _extract_summary(result, dim_key)
+        return dim_key, result.to_dict(), result.top_level_fields, elapsed, result.quality.value, summary
 
     # 构造 raw dict 给 args_fn 用（部分 fetcher 需要从 0_basic 拿 industry）
     # 但 wave 2 的 non-dependent 不需要 raw · 此处简化
@@ -114,15 +128,17 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
         futures = {pool.submit(_run, d): d for d in non_dep_dims}
         for f in as_completed(futures):
             try:
-                dim_key, result_dict, top_level = f.result(timeout=120)
+                dim_key, result_dict, top_level, elapsed, quality, summary = f.result(timeout=120)
                 out[dim_key] = result_dict
                 for k, v in top_level.items():
                     out[k] = v
-                q = (result_dict.get("_pipeline") or {}).get("quality", "?")
-                print(f"    ✓ {dim_key:20s} {q}")
+                if quality == "cached":
+                    pass  # already marked in _run
+                else:
+                    dash.mark_ok(dim_key, elapsed, summary, quality)
             except Exception as e:
                 d = futures[f]
-                print(f"    ✗ {d:20s} {type(e).__name__}: {str(e)[:80]}")
+                dash.mark_fail(d, 0.0, str(e)[:40])
                 out[d] = DimResult.error_result(d, f"{type(e).__name__}: {e}").to_dict()
 
     # Wave 3 · 依赖 industry 的 fetcher · 串行（industry 是 shared context）
@@ -130,28 +146,83 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
     # 构造 raw-shaped dict 给 args_fn
     raw_for_deps = {"0_basic": out["0_basic"]}
     for dim_key in sorted(DEPENDENT_DIMS):
+        dash.mark_running(dim_key)
         cached = raw_previous.get("dimensions", {}).get(dim_key)
         if cached and _is_resume_valid(cached):
             out[dim_key] = cached
+            dash.mark_cached(dim_key)
             continue
         fetcher = get_fetcher(dim_key)
         if not fetcher:
+            dash.mark_fail(dim_key, 0.0, "未注册")
             continue
+        t_dim = time.time()
         try:
-            # 依赖 fetcher 的 _fetch_raw 收 raw 参数 · 但 BaseFetcher.fetch() 不传 raw
-            # 临时方案：monkey-patch args_fn 变量闭包已经 bound 了 r · 但 raw 传不进去
-            # 解决：给 BaseFetcher.fetch 加可选 context 参数
             result = _fetch_with_context(fetcher, ticker, raw_for_deps)
             out[dim_key] = result.to_dict()
             for k, v in result.top_level_fields.items():
                 out[k] = v
-            print(f"    ✓ {dim_key:20s} {result.quality.value}")
+            elapsed = time.time() - t_dim
+            dash.mark_ok(dim_key, elapsed,
+                         _extract_summary(result, dim_key),
+                         result.quality.value)
         except Exception as e:
-            print(f"    ✗ {dim_key:20s} {type(e).__name__}: {str(e)[:80]}")
+            dash.mark_fail(dim_key, time.time() - t_dim, str(e)[:40])
             out[dim_key] = DimResult.error_result(dim_key, f"{type(e).__name__}: {e}").to_dict()
 
-    print(f"  [pipeline] collect 完成 · {time.time()-t0:.1f}s")
+    print()  # 留空行给看板
+    dash.done()
     return out
+
+
+def _extract_summary(result: DimResult, dim_key: str) -> str:
+    """从 DimResult 提取关键摘要 · 采集看板用."""
+    d = result.data or {}
+    # 只有 ok 且 data 非空才提取
+    if result.quality.value in ("missing", "error"):
+        return ""
+
+    extractors = {
+        "0_basic": lambda: (
+            f"{d.get('name', '?')} · ¥{d.get('price', '?')}"
+            if d.get("name") else ""
+        ),
+        "1_financials": lambda: (
+            f"ROE {d.get('roe', '?')}%" if d.get("roe") else ""
+        ),
+        "2_kline": lambda: (
+            f"{len(d.get('kline_daily', []))}日" if d.get("kline_daily") else ""
+        ),
+        "3_macro": lambda: d.get("rate_cycle", "") or d.get("growth_momentum", ""),
+        "4_peers": lambda: (
+            f"{len(d.get('peer_table', []))}家对标" if d.get("peer_table") else ""
+        ),
+        "6_research": lambda: (
+            f"{d.get('coverage', '')}家覆盖" if d.get("coverage") else ""
+        ),
+        "10_valuation": lambda: (
+            f"PE {d.get('pe', '?')}" if d.get("pe") else ""
+        ),
+        "12_capital_flow": lambda: d.get("northbound", "") or "",
+        "14_moat": lambda: str(d.get("scores", "")) if d.get("scores") else "",
+        "16_lhb": lambda: (
+            f"{d.get('lhb_count_30d', '')}次上榜" if d.get("lhb_count_30d") else ""
+        ),
+        "17_sentiment": lambda: d.get("sentiment_label", "") or "",
+        "18_trap": lambda: (
+            f"风险 {d.get('risk_score', '?')}" if d.get("risk_score") else ""
+        ),
+    }
+    if dim_key in extractors:
+        try:
+            return str(extractors[dim_key]() or "")[:40]
+        except Exception:
+            return ""
+    # 通用：取第一个非空 str 字段
+    for k, v in d.items():
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:40]
+    return ""
 
 
 def _is_resume_valid(dim_dict: dict) -> bool:
