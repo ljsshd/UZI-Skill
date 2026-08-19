@@ -13,4 +13,4 @@ import time
 
 def sleep(base_seconds: float) -> None:
     """Sleep for `base_seconds` × random(6.0, 8.0) seconds."""
-    time.sleep(base_seconds * random.uniform(6.0, 8.0))
+    time.sleep(base_seconds * random.uniform(1.2, 1.5))
