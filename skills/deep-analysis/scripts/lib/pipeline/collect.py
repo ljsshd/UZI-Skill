@@ -4,28 +4,26 @@ v3.0.0 Phase 7+ · 性能跟 legacy collect_raw_data 完全对齐.
 
 设计：
 - wave 1: 0_basic 先跑（后续 fetcher 依赖 industry）
-- wave 2: 非依赖型 fetcher **并发 max_workers=6** + mini_racer 串行锁（跟 legacy 一致）
+- wave 2: 非依赖型 fetcher **并发 max_workers=6** + mini_racer 串行组
 - wave 3: 依赖型 fetcher（3_macro / 7_industry / 9_futures / 13_policy）
 - 所有结果返 dict[dim_key, DimResult]
 
 **业务零区别保证**：
 - 输出 raw_data.json 跟 legacy 格式完全一致（ticker/data/source/fallback 顶层字段）
 - pipeline-extra 元信息放 `_pipeline` 命名空间 · 下游读不到就忽略
-- 性能：并发 + 锁 · 跟 legacy 对齐（cold ~5min · warm ~15s）
+- 性能：可终止子进程并发 + 串行组 · 单 fetcher 和整波都有硬超时
 
 feature flag：UZI_PIPELINE=1 时 stage1 走新管道 · 否则走老 collect_raw_data
 """
 from __future__ import annotations
 
 import os
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from .fetchers.registry import FETCHER_REGISTRY, get_fetcher
-from .schema import DimResult, Quality
-from .collection_dashboard import CollectionDashboard
+from .process_runner import ProcessJob, ProcessOutcome, run_process_jobs
+from .schema import DimResult
 
 
 # 依赖 0_basic.industry 的 dim · 必须在 wave 3
@@ -34,12 +32,86 @@ DEPENDENT_DIMS = {"3_macro", "7_industry", "9_futures", "13_policy"}
 # v3.0.0 · mini_racer V8 isolate 非 thread-safe · 这些 legacy fetcher 用 mini_racer
 # 必须串行跑 · 跟 legacy `_MINI_RACER_FETCHERS` 一致
 _MINI_RACER_LEGACY_MODULES = {"fetch_industry", "fetch_capital_flow", "fetch_valuation"}
-_MINI_RACER_LOCK = threading.Lock()
-
-
 def is_pipeline_enabled() -> bool:
     """feature flag · 默认关 · 只在 UZI_PIPELINE=1 时启用新管道."""
     return os.environ.get("UZI_PIPELINE") == "1"
+
+
+def _mini_racer_disabled() -> bool:
+    if os.environ.get("UZI_DISABLE_MINI_RACER") == "1":
+        return True
+    import run_real_test as rrt
+    return rrt._mini_racer_disabled()
+
+
+def _cache_ttl(fetcher) -> int:
+    spec = getattr(fetcher, "spec", None)
+    return int(getattr(spec, "cache_ttl_sec", 3600))
+
+
+def _positive_env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def _run_fetcher_job(dim_key: str, ticker: Any, raw_context: dict | None = None) -> tuple[str, dict, dict]:
+    """Child-process entrypoint returning only pickle-safe data."""
+    fetcher = get_fetcher(dim_key)
+    if not fetcher:
+        return dim_key, DimResult.empty(dim_key).to_dict(), {}
+
+    legacy_mod = getattr(fetcher, "_legacy_module", "")
+    is_mini_racer = legacy_mod in _MINI_RACER_LEGACY_MODULES
+    if is_mini_racer and _mini_racer_disabled():
+        if legacy_mod == "fetch_valuation":
+            from fetch_valuation import main_safe
+            from .validators import normalize_data, validate_result
+
+            raw_result = main_safe(ticker)
+            normalized = normalize_data(raw_result.get("data") or {})
+            result = DimResult(
+                dim_key=dim_key,
+                data=normalized,
+                source=raw_result.get("source") or "fetch_valuation (mini_racer-safe)",
+                fetched_at=time.time(),
+            )
+            result = validate_result(result, fetcher.spec)
+            return dim_key, result.to_dict(), {}
+        result = DimResult.empty(dim_key, source=f"{legacy_mod} (skipped)")
+        return dim_key, result.to_dict(), {}
+
+    rrt = None
+    if is_mini_racer:
+        import run_real_test as rrt
+        rrt._arm_mini_racer_sentinel(legacy_mod)
+    try:
+        result = (
+            _fetch_with_context(fetcher, ticker, raw_context)
+            if raw_context is not None
+            else fetcher.fetch(ticker)
+        )
+    finally:
+        if rrt is not None:
+            rrt._disarm_mini_racer_sentinel()
+    return dim_key, result.to_dict(), result.top_level_fields
+
+
+def _apply_outcome(out: dict[str, Any], outcome: ProcessOutcome) -> None:
+    if outcome.error:
+        source = "pipeline:timeout" if outcome.timed_out else "pipeline:worker"
+        out[outcome.key] = DimResult.error_result(outcome.key, outcome.error, source=source).to_dict()
+        marker = "timeout" if outcome.timed_out else "error"
+        print(f"    {marker:7s} {outcome.key:20s} {outcome.error[:80]}")
+        return
+    dim_key, result_dict, top_level = outcome.value
+    out[dim_key] = result_dict
+    for key, value in top_level.items():
+        out[key] = value
+    quality = (result_dict.get("_pipeline") or {}).get("quality", "?")
+    print(f"    ok      {dim_key:20s} {quality}")
 
 
 def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6) -> dict[str, dict]:
@@ -47,7 +119,7 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
 
     raw_previous · 用于 resume 模式 · 已有缓存的 dim 跳过.
 
-    max_workers=6 默认 · 跟 legacy 一致 · mini_racer fetcher 用 _MINI_RACER_LOCK 串行.
+    max_workers=6 默认 · mini_racer fetcher 按 serial_group 串行.
 
     返回 dict 格式（100% 跟 legacy raw_data.json 兼容）：
     {
@@ -65,167 +137,89 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
     out: dict[str, Any] = {}
     raw_previous = raw_previous or {}
 
-    # v2.17 · 采集看板
-    dash = CollectionDashboard(dim_keys=list(FETCHER_REGISTRY.keys()))
-
     # Wave 1 · 0_basic 必须先跑
-    dash.mark_running("0_basic")
+    basic_fetcher = get_fetcher("0_basic")
     basic_dim = raw_previous.get("dimensions", {}).get("0_basic")
-    if basic_dim and _is_resume_valid(basic_dim):
-        dash.mark_cached("0_basic")
+    if basic_dim and _is_resume_valid(basic_dim, ttl_sec=_cache_ttl(basic_fetcher)):
         print("  [pipeline] 0_basic · resume cache")
         out["0_basic"] = basic_dim
     else:
         print("  [pipeline] wave 1 · 0_basic", end="", flush=True)
         t_w1 = time.time()
-        basic_fetcher = get_fetcher("0_basic")
-        result = basic_fetcher.fetch(ticker)
-        out["0_basic"] = result.to_dict()
-        # 写顶层溢出字段
-        for k, v in result.top_level_fields.items():
-            out[k] = v
-        elapsed = time.time() - t_w1
-        dash.mark_ok("0_basic", elapsed,
-                     _extract_summary(result, "0_basic"),
-                     result.quality.value)
-    basic_data = out["0_basic"].get("data") or {}
+        fetcher_timeout = _positive_env_float("UZI_PIPELINE_FETCHER_TIMEOUT", 120.0)
+        outcome = run_process_jobs(
+            [ProcessJob("0_basic", _run_fetcher_job, ("0_basic", ticker), timeout_sec=fetcher_timeout)],
+            max_workers=1,
+            overall_timeout=fetcher_timeout,
+        )[0]
+        _apply_outcome(out, outcome)
+        print(f"  [pipeline] wave 1 完成 ({time.time()-t_w1:.1f}s)")
 
     # Wave 2 · 非依赖型 fetcher 并发
     non_dep_dims = [d for d in FETCHER_REGISTRY.keys()
                     if d not in DEPENDENT_DIMS and d != "0_basic"]
     print(f"  [pipeline] wave 2 · {len(non_dep_dims)} fetcher (max_workers={max_workers})")
 
-    def _run(dim_key: str) -> tuple[str, dict, dict, float, str, str]:
-        # 返回增加 elapsed, quality, summary
-        # 检查 resume
-        dash.mark_running(dim_key)
-        t_dim = time.time()
-        cached = raw_previous.get("dimensions", {}).get(dim_key)
-        if cached and _is_resume_valid(cached):
-            dash.mark_cached(dim_key)
-            return dim_key, cached, {}, 0.0, "cached", ""
+    jobs: list[ProcessJob] = []
+    fetcher_timeout = _positive_env_float("UZI_PIPELINE_FETCHER_TIMEOUT", 120.0)
+    for dim_key in non_dep_dims:
         fetcher = get_fetcher(dim_key)
         if not fetcher:
-            dash.mark_fail(dim_key, 0.0, "未注册")
-            return dim_key, DimResult.empty(dim_key).to_dict(), {}, 0.0, "missing", ""
-        # v3.0.0 · mini_racer fetcher 必须串行（V8 isolate 非 thread-safe · 跟 legacy 一致）
+            out[dim_key] = DimResult.empty(dim_key).to_dict()
+            continue
+        cached = raw_previous.get("dimensions", {}).get(dim_key)
+        if cached and _is_resume_valid(cached, ttl_sec=_cache_ttl(fetcher)):
+            out[dim_key] = cached
+            continue
         legacy_mod = getattr(fetcher, "_legacy_module", "")
-        if legacy_mod in _MINI_RACER_LEGACY_MODULES:
-            if os.environ.get("UZI_DISABLE_MINI_RACER") == "1":
-                dash.mark_fail(dim_key, 0.0, "mini_racer disabled")
-                return dim_key, DimResult.empty(dim_key).to_dict(), {}, 0.0, "skipped", ""
-            with _MINI_RACER_LOCK:
-                result = fetcher.fetch(ticker)
-        else:
-            result = fetcher.fetch(ticker)
-        elapsed = time.time() - t_dim
-        summary = _extract_summary(result, dim_key)
-        return dim_key, result.to_dict(), result.top_level_fields, elapsed, result.quality.value, summary
+        jobs.append(ProcessJob(
+            key=dim_key,
+            target=_run_fetcher_job,
+            args=(dim_key, ticker),
+            timeout_sec=fetcher_timeout,
+            serial_group="mini_racer" if legacy_mod in _MINI_RACER_LEGACY_MODULES else None,
+        ))
 
     # 构造 raw dict 给 args_fn 用（部分 fetcher 需要从 0_basic 拿 industry）
     # 但 wave 2 的 non-dependent 不需要 raw · 此处简化
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_run, d): d for d in non_dep_dims}
-        for f in as_completed(futures):
-            try:
-                dim_key, result_dict, top_level, elapsed, quality, summary = f.result(timeout=120)
-                out[dim_key] = result_dict
-                for k, v in top_level.items():
-                    out[k] = v
-                if quality == "cached":
-                    pass  # already marked in _run
-                else:
-                    dash.mark_ok(dim_key, elapsed, summary, quality)
-            except Exception as e:
-                d = futures[f]
-                dash.mark_fail(d, 0.0, str(e)[:40])
-                out[d] = DimResult.error_result(d, f"{type(e).__name__}: {e}").to_dict()
+    wave_timeout = _positive_env_float("UZI_PIPELINE_WAVE_TIMEOUT", 300.0)
+    for outcome in run_process_jobs(jobs, max_workers=max_workers, overall_timeout=wave_timeout):
+        _apply_outcome(out, outcome)
 
     # Wave 3 · 依赖 industry 的 fetcher · 串行（industry 是 shared context）
     print(f"  [pipeline] wave 3 · {len(DEPENDENT_DIMS)} dependent fetcher")
     # 构造 raw-shaped dict 给 args_fn
     raw_for_deps = {"0_basic": out["0_basic"]}
+    # v3.9.4 · 9_futures 依赖 8_materials 的 materials_detail（识别原材料期货品种）· 一并传入
+    if "8_materials" in out:
+        raw_for_deps["8_materials"] = out["8_materials"]
+    if "1_financials" in out:
+        raw_for_deps["1_financials"] = out["1_financials"]
+    dependent_jobs: list[ProcessJob] = []
     for dim_key in sorted(DEPENDENT_DIMS):
-        dash.mark_running(dim_key)
-        cached = raw_previous.get("dimensions", {}).get(dim_key)
-        if cached and _is_resume_valid(cached):
-            out[dim_key] = cached
-            dash.mark_cached(dim_key)
-            continue
         fetcher = get_fetcher(dim_key)
         if not fetcher:
-            dash.mark_fail(dim_key, 0.0, "未注册")
             continue
-        t_dim = time.time()
-        try:
-            result = _fetch_with_context(fetcher, ticker, raw_for_deps)
-            out[dim_key] = result.to_dict()
-            for k, v in result.top_level_fields.items():
-                out[k] = v
-            elapsed = time.time() - t_dim
-            dash.mark_ok(dim_key, elapsed,
-                         _extract_summary(result, dim_key),
-                         result.quality.value)
-        except Exception as e:
-            dash.mark_fail(dim_key, time.time() - t_dim, str(e)[:40])
-            out[dim_key] = DimResult.error_result(dim_key, f"{type(e).__name__}: {e}").to_dict()
+        cached = raw_previous.get("dimensions", {}).get(dim_key)
+        if cached and _is_resume_valid(cached, ttl_sec=_cache_ttl(fetcher)):
+            out[dim_key] = cached
+            continue
+        legacy_mod = getattr(fetcher, "_legacy_module", "")
+        dependent_jobs.append(ProcessJob(
+            key=dim_key,
+            target=_run_fetcher_job,
+            args=(dim_key, ticker, raw_for_deps),
+            timeout_sec=fetcher_timeout,
+            serial_group="mini_racer" if legacy_mod in _MINI_RACER_LEGACY_MODULES else None,
+        ))
+    for outcome in run_process_jobs(dependent_jobs, max_workers=1, overall_timeout=wave_timeout):
+        _apply_outcome(out, outcome)
 
-    print()  # 留空行给看板
-    dash.done()
+    print(f"  [pipeline] collect 完成 · {time.time()-t0:.1f}s")
     return out
 
 
-def _extract_summary(result: DimResult, dim_key: str) -> str:
-    """从 DimResult 提取关键摘要 · 采集看板用."""
-    d = result.data or {}
-    # 只有 ok 且 data 非空才提取
-    if result.quality.value in ("missing", "error"):
-        return ""
-
-    extractors = {
-        "0_basic": lambda: (
-            f"{d.get('name', '?')} · ¥{d.get('price', '?')}"
-            if d.get("name") else ""
-        ),
-        "1_financials": lambda: (
-            f"ROE {d.get('roe', '?')}%" if d.get("roe") else ""
-        ),
-        "2_kline": lambda: (
-            f"{len(d.get('kline_daily', []))}日" if d.get("kline_daily") else ""
-        ),
-        "3_macro": lambda: d.get("rate_cycle", "") or d.get("growth_momentum", ""),
-        "4_peers": lambda: (
-            f"{len(d.get('peer_table', []))}家对标" if d.get("peer_table") else ""
-        ),
-        "6_research": lambda: (
-            f"{d.get('coverage', '')}家覆盖" if d.get("coverage") else ""
-        ),
-        "10_valuation": lambda: (
-            f"PE {d.get('pe', '?')}" if d.get("pe") else ""
-        ),
-        "12_capital_flow": lambda: d.get("northbound", "") or "",
-        "14_moat": lambda: str(d.get("scores", "")) if d.get("scores") else "",
-        "16_lhb": lambda: (
-            f"{d.get('lhb_count_30d', '')}次上榜" if d.get("lhb_count_30d") else ""
-        ),
-        "17_sentiment": lambda: d.get("sentiment_label", "") or "",
-        "18_trap": lambda: (
-            f"风险 {d.get('risk_score', '?')}" if d.get("risk_score") else ""
-        ),
-    }
-    if dim_key in extractors:
-        try:
-            return str(extractors[dim_key]() or "")[:40]
-        except Exception:
-            return ""
-    # 通用：取第一个非空 str 字段
-    for k, v in d.items():
-        if isinstance(v, str) and v.strip():
-            return v.strip()[:40]
-    return ""
-
-
-def _is_resume_valid(dim_dict: dict) -> bool:
+def _is_resume_valid(dim_dict: dict, ttl_sec: int | None = None, now: float | None = None) -> bool:
     """判断 dim cache 是否有效 · 兼容 legacy 和 v3 格式."""
     if not isinstance(dim_dict, dict):
         return False
@@ -238,7 +232,17 @@ def _is_resume_valid(dim_dict: dict) -> bool:
     # legacy 格式：fallback=True 表示抓失败
     if dim_dict.get("fallback") is True:
         return False
-    return bool(data)
+    if not data:
+        return False
+    if ttl_sec is None:
+        return True
+    fetched_at = pp.get("fetched_at") or dim_dict.get("fetched_at")
+    try:
+        fetched_at = float(fetched_at)
+    except (TypeError, ValueError):
+        return False
+    current_time = time.time() if now is None else now
+    return 0 <= current_time - fetched_at <= ttl_sec
 
 
 def _fetch_with_context(fetcher, ticker, raw_context: dict) -> DimResult:
@@ -274,5 +278,6 @@ def _fetch_with_context(fetcher, ticker, raw_context: dict) -> DimResult:
         source=f"legacy:{fetcher._legacy_module}",
         top_level_fields=top_level,
         latency_ms=int((_time.time() - t0) * 1000),
+        fetched_at=_time.time(),
     )
     return validate_result(dim_result, fetcher.spec)
