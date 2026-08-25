@@ -272,6 +272,27 @@ Playwright 也抓不到的维度 · 再用 WebSearch / mx_api / 常识补（并�
 | Gemini | `GEMINI.md` |
 | Claude Code | `.claude-plugin/plugin.json` |
 
+## 🌐 网络预检 skill（v2.17 新增）
+
+在跑 deep-analysis 之前，**强烈建议先做一次网络预检**。触发 `network-preflight` skill：
+
+```bash
+curl -sS --max-time 5 -o /dev/null -w "%{http_code}\n" https://push2.eastmoney.com/api/qt/stock/get
+# ... 详见 skills/network-preflight/SKILL.md
+```
+
+或直接用 Python 预检模块：
+
+```bash
+cd skills/deep-analysis/scripts && python3 -c "
+from lib.network_preflight import run_preflight
+prof = run_preflight()
+"
+```
+
+`network-preflight` skill 会自动检测本地代理（Clash/V2Ray）并设置
+`HTTPS_PROXY` + `NO_PROXY`，确保国内域名直连、境外域名走代理。
+
 ## 🌐 网络受限环境（重要 · v2.4 新增）
 
 UZI-Skill 既可能在**中国大陆**运行，也可能在 **Codex / 海外云容器**里运行，
