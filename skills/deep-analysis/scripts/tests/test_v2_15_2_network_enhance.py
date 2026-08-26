@@ -130,12 +130,12 @@ def test_run_preflight_populates_diagnostics(monkeypatch):
     """run_preflight 完成时 · diagnostics 应被填入."""
     from lib import network_preflight as np
 
-    def fake_probe(domain, port=443, timeout=3.0):
+    def fake_probe(domain, proxy_url=None, timeout=5.0):
         # 模拟全不通 · 会触发 3 组诊断
         return np.DomainCheck(domain=domain, group="", reachable=False,
-                              latency_ms=0, error="blocked")
+                              latency_ms=0, error="blocked", route="blocked")
 
-    with patch.object(np, "_probe", side_effect=fake_probe), \
+    with patch.object(np, "_dual_probe", side_effect=fake_probe), \
          patch.object(np, "_detect_local_proxy",
                       return_value={"has_local_proxy": False, "detected": [], "hint": ""}):
         prof = np.run_preflight(verbose=False)
@@ -151,10 +151,11 @@ def test_run_preflight_writes_enhanced_cache(monkeypatch):
     """run_preflight 写的 cache 必须含 local_proxy + diagnostics."""
     from lib import network_preflight as np
 
-    def fake_probe(domain, port=443, timeout=3.0):
-        return np.DomainCheck(domain=domain, group="", reachable=True, latency_ms=5)
+    def fake_probe(domain, proxy_url=None, timeout=5.0):
+        return np.DomainCheck(domain=domain, group="", reachable=True,
+                              latency_ms=5, route="direct")
 
-    with patch.object(np, "_probe", side_effect=fake_probe):
+    with patch.object(np, "_dual_probe", side_effect=fake_probe):
         prof = np.run_preflight(verbose=False)
 
     cache = SCRIPTS / ".cache" / "_global" / "network_profile.json"

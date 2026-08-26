@@ -24,7 +24,7 @@ CLONE_DIR="${1:-$HOME/UZI-Skill}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_SKILLS_DIR="$HERMES_HOME/skills"
 
-SKILLS=(deep-analysis investor-panel lhb-analyzer trap-detector)
+SKILLS=(deep-analysis investor-panel lhb-analyzer trap-detector network-preflight)
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "🛠   UZI-Skill · Hermes 一键安装（绕过 Skills Guard）"
