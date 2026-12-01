@@ -357,7 +357,15 @@ def generate_panel(dims_scored: dict, raw: dict) -> dict:
         # neutral
         return "关注" if score >= 50 else "观望"
 
-    for inv in INVESTORS:
+    # A 股波段模式 (a-share-swing-2-4w): UZI_SWING=1 时只用 22 人投票。
+    _panel_investors = INVESTORS
+    if os.environ.get("UZI_SWING") == "1":
+        try:
+            from lib.a_share_swing import active_investors as _swing_investors
+            _panel_investors = _swing_investors(INVESTORS)
+        except Exception:
+            _panel_investors = INVESTORS
+    for inv in _panel_investors:
         inv_id = inv["id"]
         mandate = inv.get("mandate", "long")
         verdict_obj = _evaluate_investor(inv_id, features)

@@ -513,6 +513,8 @@ def main():
                         help="v2.10.2 · 思考深度 · lite(1-2min) / medium(5-8min · 默认) / deep(15-20min · 含 Bull-Bear 辩论 + Segmental)")
     parser.add_argument("--school", choices=["A", "B", "C", "D", "E", "F", "G", "H", "I"], default=None,
                         help="v3.5.0 · 锁定单一流派视角 · A价值/B成长/C宏观/D技术/E中国价投/F游资/G量化/H科技领袖派/I Serenity卡位猎手 · 其他派评委 skip · 报告顶部标注")
+    parser.add_argument("--swing", action="store_true",
+                        help="A 股波段模式 (a-share-swing-2-4w) · 只用 22 人评审团 · 持仓 2-4 周 · 市场只 A")
     parser.add_argument("--versus", nargs="+", metavar="TICKER",
                         help="v3.6.0 · 多股横向对比模式 · 接受 2-4 个代码 / 中文名 · 输出单 HTML "
                              "(如 --versus 600519.SH 000858.SZ · 自动 resume 复用 cache)")
@@ -581,6 +583,12 @@ def main():
                          "E": "中国价投", "F": "A 股游资", "G": "量化",
                          "H": "科技领袖派", "I": "Serenity · AI 卡位/瓶颈猎手"}
         print(f"🎯 已锁定 {args.school} 派视角 · {_SCHOOL_NAMES.get(args.school, args.school)} · 其他派评委 skip")
+
+    # A 股波段模式 · 见 docs/a-share-swing-CHANGELOG.md
+    if args.swing:
+        os.environ["UZI_SWING"] = "1"
+        args.markets = "A"
+        print("🎯 A 股波段模式 · 22 人评审团 · 持仓 2-4 周 · 市场只 A")
 
     if args.screen == "daily":
         from screen import main as screen_main
