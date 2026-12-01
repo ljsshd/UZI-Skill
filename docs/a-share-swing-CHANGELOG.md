@@ -4,6 +4,23 @@
 > 目标：只留适合 2-4 周波段的评审团，A 股专用，仓位有体现。
 > 规则：以后每次改动先出方案、等用户同意再改，并记在这里。
 
+## 2026-12-01 · 晚间：数据源按比例分流实施记录（用户已点头，一步到位改完，未提交）
+
+- 实施范围：只改分流相关的文件与测试，未动 `lib/a_share_swing.py` 的评审团与仓位规则，未动跑分逻辑。缓存 TTL 未改（`fetch_basic` 60 秒、妙想 30 分钟）。
+- `lib/data_source_registry.py`：新增 `DimRoute` + `DIM_ROUTES`（22 维 + similar_stocks，主源/备用源/每票预算/限流通道/是否依赖行业字段）与查询接口 `route_for()` / `lane_for()`；新增通道常量 `LANE_LIMITS`（妙想 2、雪球 3、push2 2）、`LANE_MIN_INTERVAL_SEC`（push2 2.0 秒）、`LANE_JITTER_SEC`（0.5 秒）、`CIRCUIT_BREAKER_TRIP_STREAK`（2 次）、`PE_PB_MISMATCH_THRESHOLD`（10%）。只做记录和查询，未动现有 `SOURCES` / tier 结构。
+- `lib/pipeline/process_runner.py`：`ProcessJob` 新增 `lane` 字段；`run_process_jobs` 新增 `lane_limits` / `lane_min_interval_sec` / `lane_jitter_sec` 参数（全默认不限流，老调用不受影响，legacy 路径照常）。启动时同时守串行组与通道并发上限、通道最小启动间隔（间隔 + 0–0.5 秒随机抖动）；补了“待启动 job 全被间隔挡住时主循环空转”的 guard（老代码会在 `min()` 空序列处抛错）。`max_workers=6` 未改，mini_racer 串行组未动。
+- `lib/pipeline/collect.py`：wave 1/2/3 的 job 按路由表标 `lane` 并传通道限流参数；新增进程级熔断器（只计 error/超时为失败，missing 是中性不计；成功清零；连续失败 2 次熔断，写环境变量 `UZI_LANE_<LANE>_DEGRADED=1`，子进程继承后跳主源走备用链；下次运行即新进程恢复）；新增每源统计（调用数/成功/失败/中性/成功率/平均耗时/是否熔断），每次 `collect()` 结束打印并追加写 `.cache/_global/source_stats.json`（只写统计数字，不写业务数据，保留最近 20 次运行，写失败不阻塞采集）。
+- `lib/data_sources.py`（`_fetch_basic_a`）：瀑布链原样保留。熔断标记生效时跳过对应主源步骤（妙想/雪球/push2 各一段，记 `_mx_degraded` / `_xq_degraded` / `_push2_degraded` 标记）；新增 `_pe_pb_mismatch()` / `_apply_pe_pb_check()`：在妙想步与雪球步各记下 PE/PB，三个返回点前比较，相对差值超 10% 时记 `_pe_pb_mismatch` 字段（只标记，不改数值、不阻塞；任一值为 None/0/负数时跳过比较）。另补热榜前十行业进 `_STOCK_INDUSTRY_MAP`（雪球 ind_name 2026-12-01 实测：科蓝/拓维 软件开发，九阳 小家电，长虹 黑色家电，全筑/金螳螂 建筑装饰，常山/华胜/证通/真视通 IT服务）。
+- `fetch_moat.py`：先探一次（intangible 查询），搜索整体失效（有效结果 0 条）时直接返回 `_skipped: search_unavailable`（`fallback: True`），不再跑剩下 4 个查询；搜索正常时行为不变。
+- 测试：新增 `tests/test_source_routing.py` 10 个测试（路由覆盖 23 维、通道常量、熔断 2 次触发/成功清零/missing 中性、统计汇总、结果归类、PE/PB 校验 7 种情形、护城河搜索死时跳过、通道限流与间隔实测）。`py_compile` 全部通过；`test_a_share_swing.py` 6/6 PASS；`test_source_routing.py` 10/10 PASS。
+- 冒烟：`fetch_basic(002081.SZ)`（已 source xq.env + mx.env，强制刷新）：名字 金螳螂、行业 建筑装饰、现价 5.41、PE 36.764、PB 1.048，雪球/妙想均无报错，`_pe_pb_mismatch` 为空（两源差值 <10%）。另测熔断路径（`UZI_LANE_XUEQIU_DEGRADED=1`）：雪球两步跳过（有标记），经 push2/腾讯/新浪兜底仍返回现价 5.41、PE 36.76、PB 1.05，行业由新增的映射表补为建筑装饰。
+- 与方案的出入（实测代码后修正，方案原文不动）：
+  - 6_research 方案表写“主 搜索”，实测代码主源是 akshare 东财研报 + cninfo 兜底，根本不走 ddgs，故路由按代码实情登记，“搜索失效跳过”不适用于该维；本轮未改 `fetch_research.py`。
+  - 熔断跳主源只在 `fetch_basic` 瀑布链里落地（该维是唯一同时扇出三通道的维）；其余维的熔断只记统计与日志，走各自内部 fallback 链，未做逐维重路由。
+  - search 通道未设并发上限（方案未给定）；妙想快照实测不带行业字段，故热榜行业靠映射表兜底。
+  - 19 维实盘比赛（cubes）本机仍为 0（301 跳转），与 token 无关，未变。
+- 状态：主代理复核通过（`py_compile` 全过；`test_a_share_swing.py` 6/6、`test_source_routing.py` 10/10；`fetch_basic(002081.SZ)` 正常与熔断两路冒烟均通过，熔断路用 `STOCK_NO_CACHE=1` 绕过 60 秒缓存后确认雪球跳过且兜底返回现价 5.41、PE 36.76、行业建筑装饰），已提交推送。
+
 ## 2026-12-01 · 晚间：数据源按比例分流方案（用户已同意切法，待确认本方案后实施）
 
 - 背景：当前取数是瀑布式，一个一个试、前面通了后面不跑，实际等于全压在一个口子上（雪球通了之后 0_basic 全走雪球，妙想通了之后估值分位全走妙想）。任一口子被限流或改规则就是整批挂。

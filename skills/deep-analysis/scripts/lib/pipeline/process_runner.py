@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import random
 import time
 from dataclasses import dataclass, field
 from multiprocessing.connection import wait
@@ -16,6 +17,10 @@ class ProcessJob:
     kwargs: dict[str, Any] = field(default_factory=dict)
     timeout_sec: float = 120.0
     serial_group: str | None = None
+    # 2026-12-01 · 按源分流：限流通道（mx / xueqiu / push2 / search / None）。
+    # lane=None 表示不限流。通道限流只约束“同时在跑”的 job 数，与
+    # serial_group 正交——两个约束同时满足才允许启动。
+    lane: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,8 +58,16 @@ def run_process_jobs(
     max_workers: int,
     overall_timeout: float,
     on_outcome: Callable[[ProcessOutcome], None] | None = None,
+    lane_limits: dict[str, int] | None = None,
+    lane_min_interval_sec: dict[str, float] | None = None,
+    lane_jitter_sec: float = 0.5,
 ) -> list[ProcessOutcome]:
-    """Run picklable callables in child processes that can be terminated."""
+    """Run picklable callables in child processes that can be terminated.
+
+    lane_limits: {lane: max concurrent jobs} · 不传则不限流.
+    lane_min_interval_sec: {lane: min seconds between launches} · 同一通道
+    两次启动之间至少间隔该秒数，另加 0–lane_jitter_sec 随机抖动。
+    """
     if max_workers < 1:
         raise ValueError("max_workers must be >= 1")
     if overall_timeout <= 0:
@@ -68,11 +81,32 @@ def run_process_jobs(
     active: dict[str, tuple[ProcessJob, Any, Any, float]] = {}
     outcomes: list[ProcessOutcome] = []
     started = time.monotonic()
+    # 2026-12-01 · 按通道限流：同一通道下次最早可启动时间（monotonic 秒）
+    lane_next_allowed: dict[str, float] = {}
 
     def record(outcome: ProcessOutcome) -> None:
         outcomes.append(outcome)
         if on_outcome is not None:
             on_outcome(outcome)
+
+    def _lane_ok(job: ProcessJob, now: float) -> bool:
+        """通道限流检查：并发上限 + 最小启动间隔."""
+        lane = job.lane
+        if not lane:
+            return True
+        if lane_limits:
+            limit = lane_limits.get(lane)
+            if limit is not None:
+                running = sum(
+                    1 for j, _p, _c, _s in active.values() if j.lane == lane
+                )
+                if running >= limit:
+                    return False
+        if lane_min_interval_sec:
+            interval = lane_min_interval_sec.get(lane)
+            if interval is not None and now < lane_next_allowed.get(lane, 0.0):
+                return False
+        return True
 
     def launch_available() -> None:
         active_groups = {
@@ -81,11 +115,13 @@ def run_process_jobs(
             if job.serial_group
         }
         while pending and len(active) < max_workers:
+            now = time.monotonic()
             selected = next(
                 (
                     index
                     for index, job in enumerate(pending)
-                    if not job.serial_group or job.serial_group not in active_groups
+                    if (not job.serial_group or job.serial_group not in active_groups)
+                    and _lane_ok(job, now)
                 ),
                 None,
             )
@@ -103,11 +139,31 @@ def run_process_jobs(
             active[job.key] = (job, process, parent_conn, time.monotonic())
             if job.serial_group:
                 active_groups.add(job.serial_group)
+            # 通道最小间隔：记录该通道下次最早启动时间（间隔 + 随机抖动）
+            if job.lane and lane_min_interval_sec and job.lane in lane_min_interval_sec:
+                lane_next_allowed[job.lane] = (
+                    time.monotonic()
+                    + lane_min_interval_sec[job.lane]
+                    + random.uniform(0, lane_jitter_sec)
+                )
 
     try:
         while pending or active:
             launch_available()
             now = time.monotonic()
+            if not active:
+                # 全部待启动 job 都被通道间隔挡住（或 pending 已空）：
+                # 老代码此处会因 min() 空序列抛错。先守 overall 超时，
+                # 未超时则短睡等待间隔过去。
+                if not pending:
+                    break
+                if now - started >= overall_timeout:
+                    for job in pending:
+                        record(ProcessOutcome(key=job.key, error="overall timeout before start", timed_out=True))
+                    pending.clear()
+                    break
+                time.sleep(0.05)
+                continue
             overall_remaining = overall_timeout - (now - started)
             if overall_remaining <= 0:
                 for key, (_job, process, conn, _job_started) in list(active.items()):

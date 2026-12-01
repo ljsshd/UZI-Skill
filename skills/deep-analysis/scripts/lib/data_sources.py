@@ -22,6 +22,7 @@ from .cache import (
     TTL_QUARTERLY,
     TTL_STATIC,
 )
+from .data_source_registry import PE_PB_MISMATCH_THRESHOLD
 from .market_router import Market, TickerInfo, parse_ticker
 
 try:
@@ -353,15 +354,52 @@ def fetch_basic(ti: TickerInfo) -> dict:
     return cached(ti.full, f"basic__{ti.code}", lambda: _fetch_basic_us(ti), ttl=TTL_REALTIME)
 
 
+def _pe_pb_mismatch(mx_pe, mx_pb, xq_pe, xq_pb,
+                    threshold: float = PE_PB_MISMATCH_THRESHOLD) -> dict | None:
+    """Cross-check MX vs XueQiu PE/PB · 返回警告 dict 或 None · 永不抛异常.
+
+    现价认雪球，估值认妙想：相对差值以妙想值为分母。任一值为 None/0/负数
+    时跳过比较（负 PE 本身就是另一种故事，不在此处判）。
+    """
+    warn: dict[str, dict[str, float]] = {}
+    for field, mx_v, xq_v in (("pe_ttm", mx_pe, xq_pe), ("pb", mx_pb, xq_pb)):
+        try:
+            mx_f, xq_f = float(mx_v), float(xq_v)
+        except (TypeError, ValueError):
+            continue
+        if mx_f <= 0 or xq_f <= 0:
+            continue
+        diff = abs(xq_f - mx_f) / mx_f
+        if diff > threshold:
+            warn[field] = {"mx": mx_f, "xueqiu": xq_f, "diff_pct": round(diff * 100, 1)}
+    return warn or None
+
+
+def _apply_pe_pb_check(out: dict, mx_pe, mx_pb, xq_pe, xq_pb) -> None:
+    """把两源 PE/PB 校验结果记到 out['_pe_pb_mismatch'] · 只标记，不改数值、不阻塞."""
+    warn = _pe_pb_mismatch(mx_pe, mx_pb, xq_pe, xq_pb)
+    if warn:
+        out["_pe_pb_mismatch"] = warn
+
+
 def _fetch_basic_a(ti: TickerInfo) -> dict:
     if ak is None:
         raise RuntimeError("akshare not installed")
     out = {"code": ti.full}
     xq_symbol = ("SH" if ti.full.endswith("SH") else "SZ") + ti.code
+    # 2026-12-01 · 通道熔断：父进程在某通道连续失败 2 次后写环境变量，
+    # 子进程继承后跳过该通道的主源步骤、直接走备用链（下次运行恢复）。
+    lane_mx_off = os.environ.get("UZI_LANE_MX_DEGRADED") == "1"
+    lane_xq_off = os.environ.get("UZI_LANE_XUEQIU_DEGRADED") == "1"
+    lane_push2_off = os.environ.get("UZI_LANE_PUSH2_DEGRADED") == "1"
+    # 两源交叉校验的取值点（各步填完即记下，避免后步覆盖）：
+    mx_pe = mx_pb = xq_pe = xq_pb = None
 
     # TIER 0 (optional): MX 妙想 Skills Hub — official NLP API. Used when MX_APIKEY is set.
     # Much more stable than scraping push2.eastmoney.com in Mainland networks.
-    if _mx_available():
+    if lane_mx_off:
+        out["_mx_degraded"] = "mx lane tripped, skipped primary"
+    elif _mx_available():
         try:
             from .mx_api import MXClient
             client = MXClient()
@@ -394,6 +432,9 @@ def _fetch_basic_a(ti: TickerInfo) -> dict:
                     if mcap_raw:
                         out["market_cap"] = f"{round(mcap_raw / 1e8, 1)}亿"
                     out["_fallback_snap"] = "mx-snapshot"
+                # 交叉校验取值点：记下妙想给的 PE/PB（后步可能覆盖）
+                mx_pe = out.get("pe_ttm")
+                mx_pb = out.get("pb")
         except Exception as e:
             out["_mx_err"] = f"{type(e).__name__}: {str(e)[:120]}"
 
@@ -401,123 +442,142 @@ def _fetch_basic_a(ti: TickerInfo) -> dict:
     # Aggressive retry: 4 attempts with 2s base delay because XueQiu SSL sometimes flakes
     # 2026-12-01: XueQiu anonymous access now returns 400016; pass XUEQIU_TOKEN
     # (xq_a_token, from ~/.uzi-skill/xq.env) when set, else anonymous as before.
-    try:
-        df = _retry(lambda: ak.stock_individual_basic_info_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
-        if df is not None and not df.empty:
-            info = dict(zip(df["item"], df["value"]))
-            industry_field = info.get("affiliate_industry")
-            industry_name = None
-            if isinstance(industry_field, dict):
-                industry_name = industry_field.get("ind_name")
-            out.update({
-                "name": info.get("org_short_name_cn") or info.get("name"),
-                "full_name": info.get("org_name_cn"),
-                "name_en": info.get("org_short_name_en"),
-                "industry": industry_name,
-                "main_business": info.get("main_operation_business"),
-                "intro": info.get("org_cn_introduction"),
-                "staff_num": info.get("staff_num"),
-                "legal_rep": info.get("legal_representative"),
-                "chairman": info.get("chairman"),
-                "actual_controller": info.get("actual_controller"),
-                "reg_asset": info.get("reg_asset"),
-                "listed_date": info.get("listed_date"),
-                "website": info.get("org_website"),
-                "office_address": info.get("office_address_cn"),
-                "province": info.get("provincial_name"),
-            })
-    except Exception as e:
-        out["_xq_basic_err"] = str(e)
+    # 2026-12-01: 通道熔断时跳过本步，直接走备用链。
+    if lane_xq_off:
+        out["_xq_degraded"] = "xueqiu lane tripped, skipped primary"
+    else:
+        try:
+            df = _retry(lambda: ak.stock_individual_basic_info_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
+            if df is not None and not df.empty:
+                info = dict(zip(df["item"], df["value"]))
+                industry_field = info.get("affiliate_industry")
+                industry_name = None
+                if isinstance(industry_field, dict):
+                    industry_name = industry_field.get("ind_name")
+                out.update({
+                    "name": info.get("org_short_name_cn") or info.get("name"),
+                    "full_name": info.get("org_name_cn"),
+                    "name_en": info.get("org_short_name_en"),
+                    "industry": industry_name,
+                    "main_business": info.get("main_operation_business"),
+                    "intro": info.get("org_cn_introduction"),
+                    "staff_num": info.get("staff_num"),
+                    "legal_rep": info.get("legal_representative"),
+                    "chairman": info.get("chairman"),
+                    "actual_controller": info.get("actual_controller"),
+                    "reg_asset": info.get("reg_asset"),
+                    "listed_date": info.get("listed_date"),
+                    "website": info.get("org_website"),
+                    "office_address": info.get("office_address_cn"),
+                    "province": info.get("provincial_name"),
+                })
+        except Exception as e:
+            out["_xq_basic_err"] = str(e)
 
     # PRIMARY: stock_individual_spot_xq (XueQiu realtime quote, bypasses push2)
     # 2026-12-01: same XUEQIU_TOKEN wiring as basic_info_xq above.
-    try:
-        df = _retry(lambda: ak.stock_individual_spot_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
-        if df is not None and not df.empty:
-            info = dict(zip(df["item"], df["value"]))
+    # 2026-12-01: 通道熔断时跳过本步，直接走备用链。
+    if lane_xq_off:
+        out["_xq_degraded"] = "xueqiu lane tripped, skipped primary"
+    else:
+        try:
+            df = _retry(lambda: ak.stock_individual_spot_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
+            if df is not None and not df.empty:
+                info = dict(zip(df["item"], df["value"]))
 
-            def _getf(*keys):
-                for k in keys:
-                    v = info.get(k)
-                    if v is not None and v != "":
-                        try:
-                            return float(v)
-                        except (ValueError, TypeError):
-                            pass
-                return None
+                def _getf(*keys):
+                    for k in keys:
+                        v = info.get(k)
+                        if v is not None and v != "":
+                            try:
+                                return float(v)
+                            except (ValueError, TypeError):
+                                pass
+                    return None
 
-            price = _getf("现价")
-            mcap = _getf("资产净值/总市值")  # XueQiu's weird key name for total 市值
-            circ = _getf("流通值")
+                price = _getf("现价")
+                mcap = _getf("资产净值/总市值")  # XueQiu's weird key name for total 市值
+                circ = _getf("流通值")
+                # 交叉校验取值点：记下雪球给的 PE/PB（out.update 会覆盖妙想的值）
+                xq_pe = _getf("市盈率(TTM)")
+                xq_pb = _getf("市净率")
 
-            out.update({
-                "price": price or out.get("price"),
-                "change_pct": _getf("涨幅"),  # real intraday pct change
-                "open": _getf("今开"),
-                "prev_close": _getf("昨收"),
-                "high": _getf("最高"),
-                "low": _getf("最低"),
-                "high_52w": _getf("52周最高"),
-                "low_52w": _getf("52周最低"),
-                "volume": _getf("成交量"),
-                "turnover": _getf("成交额"),
-                "turnover_rate": _getf("周转率"),  # XueQiu calls 换手率 → 周转率
-                "market_cap": f"{round(mcap/1e8, 1)}亿" if mcap else out.get("market_cap"),
-                "market_cap_raw": mcap,
-                "circulating_cap": f"{round(circ/1e8, 1)}亿" if circ else out.get("circulating_cap"),
-                "circulating_cap_raw": circ,
-                "pe_ttm": _getf("市盈率(TTM)"),
-                "pe_static": _getf("市盈率(静)"),
-                "pe_dynamic": _getf("市盈率(动)"),
-                "pb": _getf("市净率"),
-                "eps": _getf("每股收益"),
-                "bps": _getf("每股净资产"),
-                "dividend_yield_ttm": _getf("股息率(TTM)"),
-                "ytd_return_pct": _getf("今年以来涨幅"),
-                "amplitude": _getf("振幅"),
-                "total_shares": _getf("基金份额/总股本"),
-                "float_shares": _getf("流通股"),
-                "listed_date": str(info.get("发行日期", "")),
-            })
-            out["_fallback_snap"] = "xueqiu-spot"
-            return _ensure_a_share_basic_fields(out, ti)
-    except Exception as e:
-        out["_xq_spot_err"] = str(e)
+                out.update({
+                    "price": price or out.get("price"),
+                    "change_pct": _getf("涨幅"),  # real intraday pct change
+                    "open": _getf("今开"),
+                    "prev_close": _getf("昨收"),
+                    "high": _getf("最高"),
+                    "low": _getf("最低"),
+                    "high_52w": _getf("52周最高"),
+                    "low_52w": _getf("52周最低"),
+                    "volume": _getf("成交量"),
+                    "turnover": _getf("成交额"),
+                    "turnover_rate": _getf("周转率"),  # XueQiu calls 换手率 → 周转率
+                    "market_cap": f"{round(mcap/1e8, 1)}亿" if mcap else out.get("market_cap"),
+                    "market_cap_raw": mcap,
+                    "circulating_cap": f"{round(circ/1e8, 1)}亿" if circ else out.get("circulating_cap"),
+                    "circulating_cap_raw": circ,
+                    "pe_ttm": xq_pe,
+                    "pe_static": _getf("市盈率(静)"),
+                    "pe_dynamic": _getf("市盈率(动)"),
+                    "pb": xq_pb,
+                    "eps": _getf("每股收益"),
+                    "bps": _getf("每股净资产"),
+                    "dividend_yield_ttm": _getf("股息率(TTM)"),
+                    "ytd_return_pct": _getf("今年以来涨幅"),
+                    "amplitude": _getf("振幅"),
+                    "total_shares": _getf("基金份额/总股本"),
+                    "float_shares": _getf("流通股"),
+                    "listed_date": str(info.get("发行日期", "")),
+                })
+                out["_fallback_snap"] = "xueqiu-spot"
+                _apply_pe_pb_check(out, mx_pe, mx_pb, xq_pe, xq_pb)
+                return _ensure_a_share_basic_fields(out, ti)
+        except Exception as e:
+            out["_xq_spot_err"] = str(e)
 
     # FALLBACK 1: old stock_individual_info_em (push2 — usually blocked)
-    try:
-        df = _retry(lambda: ak.stock_individual_info_em(symbol=ti.code), attempts=2)
-        info = dict(zip(df["item"], df["value"]))
-        out.update({
-            "name": out.get("name") or info.get("股票简称"),
-            "industry": out.get("industry") or info.get("行业"),
-            "market_cap": out.get("market_cap") or info.get("总市值"),
-            "circulating_cap": out.get("circulating_cap") or info.get("流通市值"),
-            "list_date": out.get("list_date") or info.get("上市时间"),
-        })
-    except Exception as e:
-        out["_info_err"] = str(e)
+    # 2026-12-01: 通道熔断时跳过 push2 各步，直接走备用链。
+    if lane_push2_off:
+        out["_push2_degraded"] = "push2 lane tripped, skipped primary"
+    else:
+        try:
+            df = _retry(lambda: ak.stock_individual_info_em(symbol=ti.code), attempts=2)
+            info = dict(zip(df["item"], df["value"]))
+            out.update({
+                "name": out.get("name") or info.get("股票简称"),
+                "industry": out.get("industry") or info.get("行业"),
+                "market_cap": out.get("market_cap") or info.get("总市值"),
+                "circulating_cap": out.get("circulating_cap") or info.get("流通市值"),
+                "list_date": out.get("list_date") or info.get("上市时间"),
+            })
+        except Exception as e:
+            out["_info_err"] = str(e)
 
     # FALLBACK 2: stock_zh_a_spot_em (push2 bulk — usually blocked)
-    try:
-        snap = _retry(lambda: ak.stock_zh_a_spot_em(), attempts=2)
-        row = snap[snap["代码"] == ti.code]
-        if not row.empty and not out.get("price"):
-            out.update({
-                "price": float(row["最新价"].iloc[0]),
-                "change_pct": float(row["涨跌幅"].iloc[0]),
-                "pe_ttm": float(row["市盈率-动态"].iloc[0]) if row["市盈率-动态"].iloc[0] not in ("", "-", None) else out.get("pe_ttm"),
-                "pb": float(row["市净率"].iloc[0]) if row["市净率"].iloc[0] not in ("", "-", None) else out.get("pb"),
-            })
-            return _ensure_a_share_basic_fields(out, ti)
-    except Exception as e:
-        out["_snap_err"] = str(e)
+    if not lane_push2_off:
+        try:
+            snap = _retry(lambda: ak.stock_zh_a_spot_em(), attempts=2)
+            row = snap[snap["代码"] == ti.code]
+            if not row.empty and not out.get("price"):
+                out.update({
+                    "price": float(row["最新价"].iloc[0]),
+                    "change_pct": float(row["涨跌幅"].iloc[0]),
+                    "pe_ttm": float(row["市盈率-动态"].iloc[0]) if row["市盈率-动态"].iloc[0] not in ("", "-", None) else out.get("pe_ttm"),
+                    "pb": float(row["市净率"].iloc[0]) if row["市净率"].iloc[0] not in ("", "-", None) else out.get("pb"),
+                })
+                _apply_pe_pb_check(out, mx_pe, mx_pb, xq_pe, xq_pb)
+                return _ensure_a_share_basic_fields(out, ti)
+        except Exception as e:
+            out["_snap_err"] = str(e)
 
     def _needs_pe_or_mcap() -> bool:
         return not out.get("pe_ttm") or not out.get("market_cap")
 
     # Fallback 1: direct push2 HTTP for single ticker (bypass spot_em bulk)
-    if requests and (not out.get("price") or _needs_pe_or_mcap()):
+    # 2026-12-01: 通道熔断时跳过（见上 _push2_degraded 标记）。
+    if requests and not lane_push2_off and (not out.get("price") or _needs_pe_or_mcap()):
         try:
             secid = f"1.{ti.code}" if ti.full.endswith("SH") else f"0.{ti.code}"
             url = "https://push2.eastmoney.com/api/qt/stock/get"
@@ -726,6 +786,7 @@ def _fetch_basic_a(ti: TickerInfo) -> dict:
         except Exception as e:
             out["_baostock_err"] = f"{type(e).__name__}: {str(e)[:80]}"
 
+    _apply_pe_pb_check(out, mx_pe, mx_pb, xq_pe, xq_pb)
     _ensure_a_share_basic_fields(out, ti)
     return out
 
@@ -783,6 +844,13 @@ _STOCK_INDUSTRY_MAP: dict[str, str] = {
     "600893": "军工", "000768": "军工", "601989": "军工",
     # 汽车
     "600104": "汽车", "601238": "汽车", "000625": "汽车",
+    # 2026-12-01 · 热榜前十（雪球 ind_name 实测）· 雪球通道熔断 / 全挂时
+    # 的最后兜底，否则行业一空就连锁拖垮 4_peers/5_chain/7_industry/
+    # 8_materials/9_futures/13_policy 六个维度
+    "300663": "软件开发", "002261": "软件开发",
+    "002242": "小家电", "600839": "黑色家电",
+    "603030": "建筑装饰", "002081": "建筑装饰",
+    "000158": "IT服务", "600410": "IT服务", "002197": "IT服务", "002771": "IT服务",
 }
 
 

@@ -17,10 +17,19 @@ feature flag：UZI_PIPELINE=1 时 stage1 走新管道 · 否则走老 collect_ra
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any
 
+from ..cache import CACHE_ROOT
+from ..data_source_registry import (
+    CIRCUIT_BREAKER_TRIP_STREAK,
+    LANE_JITTER_SEC,
+    LANE_LIMITS,
+    LANE_MIN_INTERVAL_SEC,
+    lane_for,
+)
 from .fetchers.registry import FETCHER_REGISTRY, get_fetcher
 from .process_runner import ProcessJob, ProcessOutcome, run_process_jobs
 from .schema import DimResult
@@ -32,6 +41,187 @@ DEPENDENT_DIMS = {"3_macro", "7_industry", "9_futures", "13_policy"}
 # v3.0.0 · mini_racer V8 isolate 非 thread-safe · 这些 legacy fetcher 用 mini_racer
 # 必须串行跑 · 跟 legacy `_MINI_RACER_FETCHERS` 一致
 _MINI_RACER_LEGACY_MODULES = {"fetch_industry", "fetch_capital_flow", "fetch_valuation"}
+
+
+# ═══════════════════════════════════════════════════════════════
+# 2026-12-01 · 数据源按比例分流：熔断器 + 每源统计
+# 熔断语义（CHANGELOG 方案）：
+# - 只统计 error（异常 / 超时）为失败；missing（跑成功但没数据，如无龙虎榜
+#   记录、无 cubes）是中性，不计失败也不清零——否则 enrichment 维度的
+#   合法空结果会把通道误熔断。
+# - 某通道连续失败 CIRCUIT_BREAKER_TRIP_STREAK 次即降级：父进程写环境变量
+#   UZI_LANE_<LANE>_DEGRADED=1，之后新启动的子进程继承该变量，fetch_basic
+#   的瀑布链会跳过该通道的主源步骤、直接走备用链（其余维靠各自内部
+#   fallback 链）。熔断状态是进程级生命期——“下次运行恢复”即新进程恢复。
+# - 成功（full/partial）清零该通道的连续失败计数。
+# ═══════════════════════════════════════════════════════════════
+_LANE_FAILURE_STREAK: dict[str, int] = {}
+_LANE_TRIPPED: set[str] = set()
+_LANE_ENV_FLAG = {
+    "mx": "UZI_LANE_MX_DEGRADED",
+    "xueqiu": "UZI_LANE_XUEQIU_DEGRADED",
+    "push2": "UZI_LANE_PUSH2_DEGRADED",
+    "search": "UZI_LANE_SEARCH_DEGRADED",
+}
+_SOURCE_STATS_FILE = CACHE_ROOT / "_global" / "source_stats.json"
+_SOURCE_STATS_KEEP_RUNS = 20
+
+
+def lane_is_tripped(lane: str | None) -> bool:
+    """某通道是否已熔断."""
+    return bool(lane) and lane in _LANE_TRIPPED
+
+
+def reset_lane_breaker() -> None:
+    """测试 / 手动恢复用：清空熔断状态（含环境变量标记）."""
+    _LANE_FAILURE_STREAK.clear()
+    _LANE_TRIPPED.clear()
+    for flag in _LANE_ENV_FLAG.values():
+        os.environ.pop(flag, None)
+
+
+def _record_lane_outcome(lane: str | None, ok: bool | None) -> bool:
+    """记录一次通道结果 · 返回该通道是否刚刚熔断.
+
+    ok=True 成功（清零）；ok=False 失败（+1，满 2 次熔断）；
+    ok=None 中性（missing，不动计数）。
+    """
+    if not lane or ok is None:
+        return False
+    if ok:
+        _LANE_FAILURE_STREAK[lane] = 0
+        return False
+    streak = _LANE_FAILURE_STREAK.get(lane, 0) + 1
+    _LANE_FAILURE_STREAK[lane] = streak
+    if streak >= CIRCUIT_BREAKER_TRIP_STREAK and lane not in _LANE_TRIPPED:
+        _LANE_TRIPPED.add(lane)
+        flag = _LANE_ENV_FLAG.get(lane)
+        if flag:
+            os.environ[flag] = "1"
+        print(f"  [pipeline] ⚠ 通道熔断 · {lane} 连续失败 {streak} 次 · "
+              f"后续走备用链（{flag}=1）")
+        return True
+    return False
+
+
+class _SourceStats:
+    """单次 collect() 的每源统计 · 只记实际执行的 job（resume 缓存不计）."""
+
+    def __init__(self) -> None:
+        self.lanes: dict[str, dict[str, Any]] = {}
+
+    def record(self, lane: str | None, ok: bool | None,
+               latency_ms: int | None) -> None:
+        key = lane or "other"
+        bucket = self.lanes.setdefault(key, {
+            "calls": 0, "success": 0, "failure": 0, "neutral": 0,
+            "total_latency_ms": 0, "latency_samples": 0,
+        })
+        bucket["calls"] += 1
+        if ok is True:
+            bucket["success"] += 1
+        elif ok is False:
+            bucket["failure"] += 1
+        else:
+            bucket["neutral"] += 1
+        if latency_ms is not None:
+            bucket["total_latency_ms"] += int(latency_ms)
+            bucket["latency_samples"] += 1
+
+    def summary(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for lane, b in sorted(self.lanes.items()):
+            calls = b["calls"]
+            decided = b["success"] + b["failure"]
+            samples = b["latency_samples"]
+            out[lane] = {
+                "calls": calls,
+                "success": b["success"],
+                "failure": b["failure"],
+                "neutral": b["neutral"],
+                "success_rate": round(b["success"] / decided, 3) if decided else None,
+                "total_latency_ms": b["total_latency_ms"],
+                "avg_latency_ms": round(b["total_latency_ms"] / samples) if samples else None,
+                "tripped": lane in _LANE_TRIPPED,
+            }
+        return out
+
+
+def _classify_outcome(outcome: ProcessOutcome,
+                      result_dict: dict | None) -> tuple[bool | None, int | None]:
+    """把一次 job 结果归类为成功 / 失败 / 中性 + 耗时.
+
+    失败 = 子进程报错 / 超时 / quality=error；成功 = quality full/partial；
+    中性 = quality missing（跑成功但没数据，不代表源挂了）。
+    """
+    if outcome.error:
+        return False, None
+    if not result_dict:
+        return False, None
+    pp = result_dict.get("_pipeline") or {}
+    quality = pp.get("quality") or ""
+    latency = pp.get("latency_ms")
+    try:
+        latency = int(latency) if latency is not None else None
+    except (TypeError, ValueError):
+        latency = None
+    if quality in ("full", "partial"):
+        return True, latency
+    if quality == "error":
+        return False, latency
+    return None, latency
+
+
+def _record_outcome(stats: _SourceStats, outcome: ProcessOutcome,
+                    out: dict[str, Any]) -> None:
+    """一次 job 完成：记统计 + 推熔断器."""
+    dim_key = outcome.key
+    lane = lane_for(dim_key)
+    result_dict = out.get(dim_key) if isinstance(out.get(dim_key), dict) else None
+    ok, latency = _classify_outcome(outcome, result_dict)
+    stats.record(lane, ok, latency)
+    _record_lane_outcome(lane, ok)
+
+
+def _write_source_stats(ticker_label: str, stats: _SourceStats) -> None:
+    """把本次运行的每源统计追加写到 .cache/_global/source_stats.json.
+
+    只写统计数字，不写任何真实业务数据；写失败只打印警告，绝不阻塞采集。
+    保留最近 _SOURCE_STATS_KEEP_RUNS 次运行。
+    """
+    try:
+        record = {
+            "ticker": ticker_label,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "lanes": stats.summary(),
+        }
+        path = _SOURCE_STATS_FILE
+        runs: list[dict] = []
+        if path.exists():
+            try:
+                runs = json.loads(path.read_text(encoding="utf-8")).get("runs", [])
+            except (json.JSONDecodeError, AttributeError):
+                runs = []
+        runs.append(record)
+        runs = runs[-_SOURCE_STATS_KEEP_RUNS:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"runs": runs}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        print(f"  [pipeline] ⚠ 写 source_stats 失败（不影响采集）: {e}")
+
+
+def _print_source_stats(stats: _SourceStats) -> None:
+    print("  [pipeline] 每源统计：")
+    for lane, s in stats.summary().items():
+        rate = f"{s['success_rate'] * 100:.0f}%" if s["success_rate"] is not None else "—"
+        avg = f"{s['avg_latency_ms']}ms" if s["avg_latency_ms"] is not None else "—"
+        trip = " · 已熔断" if s["tripped"] else ""
+        print(f"    {lane:8s} 调用 {s['calls']:2d} · 成功 {s['success']:2d} · "
+              f"失败 {s['failure']:2d} · 中性 {s['neutral']:2d} · "
+              f"成功率 {rate} · 平均耗时 {avg}{trip}")
 def is_pipeline_enabled() -> bool:
     """feature flag · 默认关 · 只在 UZI_PIPELINE=1 时启用新管道."""
     return os.environ.get("UZI_PIPELINE") == "1"
@@ -182,6 +372,9 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
     t0 = time.time()
     out: dict[str, Any] = {}
     raw_previous = raw_previous or {}
+    # 2026-12-01 · 按源分流统计（本次 collect 的每源调用/成功率/耗时）
+    stats = _SourceStats()
+    ticker_label = str(getattr(ticker, "full", ticker))
     from lib.event_integrity import sanitize_hk_events
     if sanitize_hk_events(raw_previous):
         raw_previous.get("dimensions", {}).pop("15_events", None)
@@ -208,11 +401,16 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
         t_w1 = time.time()
         fetcher_timeout = _positive_env_float("UZI_PIPELINE_FETCHER_TIMEOUT", 120.0)
         outcome = run_process_jobs(
-            [ProcessJob("0_basic", _run_fetcher_job, ("0_basic", ticker), timeout_sec=fetcher_timeout)],
+            [ProcessJob("0_basic", _run_fetcher_job, ("0_basic", ticker), timeout_sec=fetcher_timeout,
+                        lane=lane_for("0_basic"))],
             max_workers=1,
             overall_timeout=fetcher_timeout,
+            lane_limits=LANE_LIMITS,
+            lane_min_interval_sec=LANE_MIN_INTERVAL_SEC,
+            lane_jitter_sec=LANE_JITTER_SEC,
         )[0]
         _apply_outcome(out, outcome)
+        _record_outcome(stats, outcome, out)
         print(f"  [pipeline] wave 1 完成 ({time.time()-t_w1:.1f}s)")
 
     # Wave 2 · 非依赖型 fetcher 并发
@@ -245,13 +443,20 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
             args=(dim_key, ticker),
             timeout_sec=fetcher_timeout,
             serial_group="mini_racer" if legacy_mod in _MINI_RACER_LEGACY_MODULES else None,
+            lane=lane_for(dim_key),
         ))
 
     # 构造 raw dict 给 args_fn 用（部分 fetcher 需要从 0_basic 拿 industry）
     # 但 wave 2 的 non-dependent 不需要 raw · 此处简化
     wave_timeout = _positive_env_float("UZI_PIPELINE_WAVE_TIMEOUT", 300.0)
-    for outcome in run_process_jobs(jobs, max_workers=max_workers, overall_timeout=wave_timeout):
+    for outcome in run_process_jobs(
+        jobs, max_workers=max_workers, overall_timeout=wave_timeout,
+        lane_limits=LANE_LIMITS,
+        lane_min_interval_sec=LANE_MIN_INTERVAL_SEC,
+        lane_jitter_sec=LANE_JITTER_SEC,
+    ):
         _apply_outcome(out, outcome)
+        _record_outcome(stats, outcome, out)
 
     # Wave 3 · 依赖 industry 的 fetcher · 串行（industry 是 shared context）
     print(f"  [pipeline] wave 3 · {len(DEPENDENT_DIMS)} dependent fetcher")
@@ -280,11 +485,20 @@ def collect(ticker: Any, raw_previous: dict | None = None, max_workers: int = 6)
             args=(dim_key, ticker, raw_for_deps),
             timeout_sec=fetcher_timeout,
             serial_group="mini_racer" if legacy_mod in _MINI_RACER_LEGACY_MODULES else None,
+            lane=lane_for(dim_key),
         ))
-    for outcome in run_process_jobs(dependent_jobs, max_workers=1, overall_timeout=wave_timeout):
+    for outcome in run_process_jobs(
+        dependent_jobs, max_workers=1, overall_timeout=wave_timeout,
+        lane_limits=LANE_LIMITS,
+        lane_min_interval_sec=LANE_MIN_INTERVAL_SEC,
+        lane_jitter_sec=LANE_JITTER_SEC,
+    ):
         _apply_outcome(out, outcome)
+        _record_outcome(stats, outcome, out)
 
     print(f"  [pipeline] collect 完成 · {time.time()-t0:.1f}s")
+    _print_source_stats(stats)
+    _write_source_stats(ticker_label, stats)
     return out
 
 

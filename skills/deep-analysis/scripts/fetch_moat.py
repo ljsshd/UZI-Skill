@@ -72,6 +72,29 @@ def _result_mentions_company(result: dict, company_name: str, superstar_names: s
     return False
 
 
+def _search_moat_query(q: str, name: str, superstar_set: set) -> dict:
+    """一次护城河搜索：权威域 search_trusted，不足 3 条时用普通 search 补位。
+
+    返回 {"text", "snippets"}；搜索整体失效（ddgs 返 0 条）时两者都为空。
+    """
+    # v2.7.3 · 护城河查询用 14_moat 权威域（每经/一财/中证网/华尔街见闻）
+    # 权威域未命中时用普通 search 补位
+    res_t = search_trusted(q, dim_key="14_moat", max_results=6)
+    res = res_t if len(res_t) >= 3 else list(res_t) + list(search(q, max_results=6))
+    # Filter: remove errors + dictionary garbage + 公司名不匹配的污染结果（v2.15.1）
+    valid = [r for r in res
+             if "error" not in r
+             and not _is_garbage(r.get("body", "") + r.get("title", ""))
+             and _result_mentions_company(r, name, superstar_set)]
+    return {
+        "text": " ".join(r.get("body", "") for r in valid),
+        "snippets": [
+            {"title": r.get("title", "")[:80], "body": r.get("body", "")[:200], "url": r.get("url", "")}
+            for r in valid[:2]
+        ],
+    }
+
+
 def main(ticker: str) -> dict:
     ti = parse_ticker(ticker)
     basic = ds.fetch_basic(ti)
@@ -92,25 +115,30 @@ def main(ticker: str) -> dict:
     # v2.15.1 · 计算 superstar polluters（排除目标本身）· 防止 DDGS 对生僻公司返超级股票的结果
     superstar_set = {p for p in _SUPERSTAR_POLLUTERS if p not in (name or "") and p not in (full_name or "")}
 
+    # 2026-12-01 · 按比例分流：先探一次，搜索死了就标跳过、不重试剩下 4 个查询。
+    # ddgs 在本机常返 0 条，5 个查询全跑等于空转 10 次搜索调用。
     results: dict[str, dict] = {}
-    for key, q in queries.items():
-        # v2.7.3 · 护城河查询用 14_moat 权威域（每经/一财/中证网/华尔街见闻）
-        # 权威域未命中时用普通 search 补位
-        res_t = search_trusted(q, dim_key="14_moat", max_results=6)
-        res = res_t if len(res_t) >= 3 else list(res_t) + list(search(q, max_results=6))
-        # Filter: remove errors + dictionary garbage + 公司名不匹配的污染结果（v2.15.1）
-        valid = [r for r in res
-                 if "error" not in r
-                 and not _is_garbage(r.get("body", "") + r.get("title", ""))
-                 and _result_mentions_company(r, name, superstar_set)]
-        combined_text = " ".join(r.get("body", "") for r in valid)
-        results[key] = {
-            "text": combined_text,
-            "snippets": [
-                {"title": r.get("title", "")[:80], "body": r.get("body", "")[:200], "url": r.get("url", "")}
-                for r in valid[:2]
-            ],
+    probe = _search_moat_query(queries["intangible"], name, superstar_set)
+    if not probe["text"].strip() and not probe["snippets"]:
+        return {
+            "ticker": ti.full,
+            "data": {
+                "intangible": "—", "switching": "—", "network": "—", "scale": "—",
+                "scores": {}, "scores_available": False,
+                "scores_note": "搜索不可用，已跳过（不重试）。",
+                "rd_summary": "—",
+                "web_search_snippets": {},
+                "moat_framework": ["intangible", "switching", "network", "scale", "efficient_scale"],
+                "_skipped": "search_unavailable",
+            },
+            "source": "web_search:ddgs (unavailable)",
+            "fallback": True,
         }
+    results["intangible"] = probe
+    for key, q in queries.items():
+        if key == "intangible":
+            continue
+        results[key] = _search_moat_query(q, name, superstar_set)
 
     # Score each moat dimension (1-10)
     intangible_score = _evaluate(

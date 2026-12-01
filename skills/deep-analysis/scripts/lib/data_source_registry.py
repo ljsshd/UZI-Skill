@@ -665,6 +665,124 @@ _TIER2_EXTRA_V273: list[DataSource] = [
 
 
 # ═══════════════════════════════════════════════════════════════
+# 2026-12-01 · 按比例分流 · 按维度路由表（CHANGELOG 方案实施）
+# 纯记录 + 查询接口 · 不改动 SOURCES / tier 结构。
+# 每维一行：主源 / 备用源 / 每票预算 / 限流通道 / 是否依赖行业字段。
+# lane（限流通道）：
+#   "mx"     · 妙想官方 API（mkapi2.dfcfs.com）· 配额最金贵
+#   "xueqiu" · 雪球 akshare 后端（需 XUEQIU_TOKEN）
+#   "push2"  · 东财系 HTTP（push2 / em_data / akshare 东财端点）· 同享限流命运
+#   "search" · ddgs 搜索（本机常返 0 结果 · 见 skip_when_search_dead）
+#   None     · 不限流（走缓存 / 法定源 / 混合源）
+# 注意：6_research 方案表写“主 搜索”，实测代码主源是 akshare 东财研报
+# （stock_research_report_em）+ cninfo 兜底，根本不走 ddgs，故路由按代码
+# 实情登记，“搜索失效跳过”不适用于该维。
+# ═══════════════════════════════════════════════════════════════
+
+# 按源并发上限（wave 2 并发执行时生效 · max_workers=6 不变）
+LANE_LIMITS: dict[str, int] = {"mx": 2, "xueqiu": 3, "push2": 2}
+# push2 每次调用最小间隔（秒）· 另加 0–0.5s 随机抖动
+LANE_MIN_INTERVAL_SEC: dict[str, float] = {"push2": 2.0}
+LANE_JITTER_SEC = 0.5
+# 熔断：某通道连续失败（error / 超时）这么多次即降级 · 下次运行恢复
+CIRCUIT_BREAKER_TRIP_STREAK = 2
+# PE/PB 两源交叉校验阈值（相对差值）· 超过只标记 _pe_pb_mismatch，不改数值
+PE_PB_MISMATCH_THRESHOLD = 0.10
+
+
+@dataclass(frozen=True)
+class DimRoute:
+    dim_key: str
+    primary: str                    # 主源（registry id 或约定俗成的源名）
+    backups: tuple[str, ...] = ()   # 备用源（按顺序）
+    budget: int = 1                 # 每票调用预算（主源调用次数）
+    lane: str | None = None         # 限流通道：mx / xueqiu / push2 / search / None
+    depends_on_industry: bool = False
+    skip_when_search_dead: bool = False  # 搜索失效时标跳过、不重试
+
+
+DIM_ROUTES: dict[str, DimRoute] = {
+    "0_basic": DimRoute("0_basic", "xq_api",
+                        ("mx_api", "em_push2", "tencent_qt", "sina_quote"),
+                        budget=3, lane="xueqiu"),
+    "1_financials": DimRoute("1_financials", "mx_api",
+                             ("sina_quote", "em_data"),
+                             budget=2, lane="mx"),
+    "2_kline": DimRoute("2_kline", "em_push2",
+                        ("tencent_qt", "baostock"),
+                        budget=2, lane="push2"),
+    "3_macro": DimRoute("3_macro", "ddgs",
+                        ("mx_api", "stats_gov"),
+                        budget=1, lane="search", depends_on_industry=True),
+    "4_peers": DimRoute("4_peers", "em_data",
+                        ("mx_api",),
+                        budget=1, lane="push2", depends_on_industry=True),
+    "5_chain": DimRoute("5_chain", "ddgs",
+                        ("mx_api",),
+                        budget=1, lane="search", depends_on_industry=True),
+    "6_fund_holders": DimRoute("6_fund_holders", "em_data",
+                               ("akshare_lhb",),
+                               budget=1, lane="push2"),
+    "6_research": DimRoute("6_research", "akshare_research_em",
+                           ("cninfo", "mx_api"),
+                           budget=1, lane="push2"),
+    "7_industry": DimRoute("7_industry", "ddgs",
+                           ("mx_api", "cninfo"),
+                           budget=1, lane="search", depends_on_industry=True),
+    "8_materials": DimRoute("8_materials", "ddgs",
+                            ("mx_api", "qh99_inventory"),
+                            budget=1, lane="search", depends_on_industry=True),
+    "9_futures": DimRoute("9_futures", "ddgs",
+                          ("mx_api", "shfe"),
+                          budget=1, lane="search", depends_on_industry=True),
+    "10_valuation": DimRoute("10_valuation", "mx_api",
+                             ("baidu_valuation",),
+                             budget=4, lane="mx"),
+    "11_governance": DimRoute("11_governance", "em_data",
+                              ("cninfo", "ddgs"),
+                              budget=1, lane="push2"),
+    "12_capital_flow": DimRoute("12_capital_flow", "em_data",
+                                ("tencent_qt",),
+                                budget=2, lane="push2"),
+    "13_policy": DimRoute("13_policy", "ddgs",
+                          ("mx_api", "gov_cn"),
+                          budget=1, lane="search", depends_on_industry=True),
+    "14_moat": DimRoute("14_moat", "ddgs",
+                        (),
+                        budget=1, lane="search", skip_when_search_dead=True),
+    "15_events": DimRoute("15_events", "cninfo",
+                          ("em_data", "xq_api"),
+                          budget=2, lane="push2"),
+    "16_lhb": DimRoute("16_lhb", "akshare_lhb",
+                       ("em_data",),
+                       budget=2, lane="push2"),
+    "17_sentiment": DimRoute("17_sentiment", "xq_api",
+                             ("ddgs",),
+                             budget=1, lane="xueqiu"),
+    "18_trap": DimRoute("18_trap", "ddgs",
+                        ("mx_api",),
+                        budget=1, lane="search"),
+    "19_contests": DimRoute("19_contests", "xq_api",
+                            ("guba_em_list",),
+                            budget=1, lane="xueqiu"),
+    "similar_stocks": DimRoute("similar_stocks", "em_data",
+                               ("mx_api",),
+                               budget=1, lane="push2"),
+}
+
+
+def route_for(dim_key: str) -> DimRoute | None:
+    """返回某维度的分流路由 · 未登记返 None."""
+    return DIM_ROUTES.get(dim_key)
+
+
+def lane_for(dim_key: str) -> str | None:
+    """返回某维度的限流通道 · 未登记或不限流返 None."""
+    route = DIM_ROUTES.get(dim_key)
+    return route.lane if route else None
+
+
+# ═══════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════
 
