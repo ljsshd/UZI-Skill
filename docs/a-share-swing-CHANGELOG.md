@@ -4,6 +4,14 @@
 > 目标：只留适合 2-4 周波段的评审团，A 股专用，仓位有体现。
 > 规则：以后每次改动先出方案、等用户同意再改，并记在这里。
 
+## 2026-12-01 · 晚间：雪球 token 接入，修复行业/实时行情缺失（用户已给 token）
+
+- 根因：雪球匿名访问被封，akshare 的 `stock_individual_basic_info_xq` / `stock_individual_spot_xq` 匿名调返回 400016，导致 10 只全缺所属行业，并连锁拖垮行业增速、同业、上下游等维度。
+- 改动：`lib/data_sources.py` 的 `fetch_basic` 在调这两个函数时传入 `token=os.environ.get("XUEQIU_TOKEN")`（无 token 时保持原匿名行为）；`fetch_contests.py` 的雪球 cubes 请求在有 token 时加 `Cookie: xq_a_token=...` 请求头。
+- Token 存放在 `~/.uzi-skill/xq.env`（`XUEQIU_TOKEN`，600 权限，仓库外）；另按 UZI Playwright 格式写了 `~/.uzi-skill/playwright-xueqiu/cookies.json`（`_has_valid_cookies()` 验证通过）。Token 值不进仓库、不进记忆、不贴聊天。
+- 验证：`fetch_basic` 实测 002081 行业=建筑装饰、000158 行业=IT服务，现价正常，`_xq_basic_err` / `_xq_spot_err` 均为空。19 维实盘比赛（cubes）本机仍为 0——该接口在本机网络返回 301 跳转，非 token 问题，待后续在可用网络或用户浏览器里再核。
+- 注意：MX key（新平台 mxapi.eastmoney.com）与 UZI `lib/mx_api.py` 的老端点 `mkapi2.dfcfs.com` 不兼容（老端点报 114 密钥不存在），估值分位仍待另修；MCP 端点本身已验证可用。
+
 ## 2026-12-01 · 晚间：热榜驱动选股 + 持仓上限 3 只（用户已确认）
 
 - 规则（用户 2026-12-01 晚间确认写入）：“2026-12-01：选股改为热榜驱动——雪球/东方财富热榜前十为候选池，22人波段面板打分决定买/卖/止损；同时持仓上限3只；不预先承诺买入特定股票；一字板不追，等开板分歧回封。”

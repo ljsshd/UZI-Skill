@@ -399,8 +399,10 @@ def _fetch_basic_a(ti: TickerInfo) -> dict:
 
     # PRIMARY: stock_individual_basic_info_xq (XueQiu backend, bypasses eastmoney push2)
     # Aggressive retry: 4 attempts with 2s base delay because XueQiu SSL sometimes flakes
+    # 2026-12-01: XueQiu anonymous access now returns 400016; pass XUEQIU_TOKEN
+    # (xq_a_token, from ~/.uzi-skill/xq.env) when set, else anonymous as before.
     try:
-        df = _retry(lambda: ak.stock_individual_basic_info_xq(symbol=xq_symbol), attempts=4, sleep=2.0)
+        df = _retry(lambda: ak.stock_individual_basic_info_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
         if df is not None and not df.empty:
             info = dict(zip(df["item"], df["value"]))
             industry_field = info.get("affiliate_industry")
@@ -428,8 +430,9 @@ def _fetch_basic_a(ti: TickerInfo) -> dict:
         out["_xq_basic_err"] = str(e)
 
     # PRIMARY: stock_individual_spot_xq (XueQiu realtime quote, bypasses push2)
+    # 2026-12-01: same XUEQIU_TOKEN wiring as basic_info_xq above.
     try:
-        df = _retry(lambda: ak.stock_individual_spot_xq(symbol=xq_symbol), attempts=4, sleep=2.0)
+        df = _retry(lambda: ak.stock_individual_spot_xq(symbol=xq_symbol, token=os.environ.get("XUEQIU_TOKEN")), attempts=4, sleep=2.0)
         if df is not None and not df.empty:
             info = dict(zip(df["item"], df["value"]))
 

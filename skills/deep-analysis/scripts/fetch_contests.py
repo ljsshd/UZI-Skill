@@ -23,6 +23,7 @@
 }
 """
 import json
+import os
 import re
 import sys
 import time
@@ -42,7 +43,14 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 # ─────────────────────────────────────────────────────────────
 def _xq_session() -> requests.Session:
     s = requests.Session()
-    s.headers.update({"User-Agent": UA, "Referer": "https://xueqiu.com/"})
+    headers = {"User-Agent": UA, "Referer": "https://xueqiu.com/"}
+    # 2026-12-01: cubes endpoint requires login since 2026 (400016 anonymous).
+    # Pass XUEQIU_TOKEN (xq_a_token, from ~/.uzi-skill/xq.env) as a cookie
+    # so the HTTP path works without Playwright (no network in sandbox).
+    _tok = os.environ.get("XUEQIU_TOKEN")
+    if _tok:
+        headers["Cookie"] = f"xq_a_token={_tok}"
+    s.headers.update(headers)
     try:
         s.get("https://xueqiu.com/", timeout=10)
     except Exception:
