@@ -674,6 +674,9 @@ _TIER2_EXTRA_V273: list[DataSource] = [
 #   "push2"  · 东财系 HTTP（push2 / em_data / akshare 东财端点）· 同享限流命运
 #   "search" · ddgs 搜索（本机常返 0 结果 · 见 skip_when_search_dead）
 #   None     · 不限流（走缓存 / 法定源 / 混合源）
+# 备用源里的 "mx_news" / "mx_query" 不是 registry 源 id，是 lib/web_search.py
+# 的 MX 兜底（v2.15.2）：ddgs 返回空时，14_moat 走 MX /query（每只票 1 条
+# 合并问题），其余搜索维走 MX /news-search（资讯搜索 skill，独立额度）。
 # 注意：6_research 方案表写“主 搜索”，实测代码主源是 akshare 东财研报
 # （stock_research_report_em）+ cninfo 兜底，根本不走 ddgs，故路由按代码
 # 实情登记，“搜索失效跳过”不适用于该维。
@@ -712,7 +715,7 @@ DIM_ROUTES: dict[str, DimRoute] = {
                         ("tencent_qt", "baostock"),
                         budget=2, lane="push2"),
     "3_macro": DimRoute("3_macro", "ddgs",
-                        ("mx_api", "stats_gov"),
+                        ("mx_news", "mx_api", "stats_gov"),
                         budget=1, lane="search", depends_on_industry=True),
     "4_peers": DimRoute("4_peers", "em_data",
                         ("mx_api",),
@@ -727,13 +730,13 @@ DIM_ROUTES: dict[str, DimRoute] = {
                            ("cninfo", "mx_api"),
                            budget=1, lane="push2"),
     "7_industry": DimRoute("7_industry", "ddgs",
-                           ("mx_api", "cninfo"),
+                           ("mx_news", "mx_api", "cninfo"),
                            budget=1, lane="search", depends_on_industry=True),
     "8_materials": DimRoute("8_materials", "ddgs",
-                            ("mx_api", "qh99_inventory"),
+                            ("mx_news", "mx_api", "qh99_inventory"),
                             budget=1, lane="search", depends_on_industry=True),
     "9_futures": DimRoute("9_futures", "ddgs",
-                          ("mx_api", "shfe"),
+                          ("mx_news", "mx_api", "shfe"),
                           budget=1, lane="search", depends_on_industry=True),
     "10_valuation": DimRoute("10_valuation", "mx_api",
                              ("baidu_valuation",),
@@ -745,22 +748,22 @@ DIM_ROUTES: dict[str, DimRoute] = {
                                 ("tencent_qt",),
                                 budget=2, lane="push2"),
     "13_policy": DimRoute("13_policy", "ddgs",
-                          ("mx_api", "gov_cn"),
+                          ("mx_news", "mx_api", "gov_cn"),
                           budget=1, lane="search", depends_on_industry=True),
     "14_moat": DimRoute("14_moat", "ddgs",
-                        (),
+                        ("mx_query",),
                         budget=1, lane="search", skip_when_search_dead=True),
     "15_events": DimRoute("15_events", "cninfo",
-                          ("em_data", "xq_api"),
+                          ("em_data", "xq_api", "mx_news"),
                           budget=2, lane="push2"),
     "16_lhb": DimRoute("16_lhb", "akshare_lhb",
                        ("em_data",),
                        budget=2, lane="push2"),
     "17_sentiment": DimRoute("17_sentiment", "xq_api",
-                             ("ddgs",),
+                             ("ddgs", "mx_news"),
                              budget=1, lane="xueqiu"),
     "18_trap": DimRoute("18_trap", "ddgs",
-                        ("mx_api",),
+                        ("mx_news", "mx_api"),
                         budget=1, lane="search"),
     "19_contests": DimRoute("19_contests", "xq_api",
                             ("guba_em_list",),

@@ -4,6 +4,23 @@
 > 目标：只留适合 2-4 周波段的评审团，A 股专用，仓位有体现。
 > 规则：以后每次改动先出方案、等用户同意再改，并记在这里。
 
+## 2026-12-02 · 晚间：妙想分流——ddgs 已死维改走 MX（用户已批准，先拿能拿的）
+
+- 背景：ddgs 在本机修不通（库之前漏装，补装 ddgs 9.16.1 后 primp 客户端不走系统代理、直连 DNS 失败；DuckDuckGo 对本机出口 IP 返回 202 机器人验证页；ddgs 9.16.1 里 bing/google/yandex 引擎被上游禁用）。妙想按 skill 分额度：金融数据 `/query` 150/天（面板已在用），资讯搜索 `/news-search` 150/天（此前一次没用过）。
+- 批量验证（实测，不假设）：
+  - `/query` 多实体：一次问常山北明+拓维信息+超声电子护城河，entityTagDTOList 认出 3 只，专利 dto 覆盖常山北明+超声电子、公司亮点 dto 覆盖多只——一次调用能拿多只，但每只覆盖不均（拓维信息无专利 dto）。
+  - `/query` 多维度：一次问常山北明护城河+近期利空+PE/PB 五年分位，一次返回 5 年 PE 分位、PB 分位、公司亮点、公司简介、机构持仓——多维一次给全。
+  - `/news-search` 多票：一次问三只票最新消息，返回 12 条，常山北明 3 / 拓维信息 4 / 超声电子 5——一次调用覆盖多只。
+  - 落地方式：多实体/多票合并需要跨票协调（fetcher 是按票并行子进程），超出本次改动范围（只改 web_search + 路由表 + 测试 + CHANGELOG），先落地“每只票一次 MX 抓取、结果进共享缓存、多维共读”；多实体合并（护城河 10 只→2 次、新闻 10 只→约 4 次）已验证可行，留待后续（需 collect/driver 加预取步骤，另出方案等同意再改）。
+- 改动：
+  - `lib/web_search.py`：新增 MX 兜底。`search()` / `search_trusted()` 保持 ddgs 优先，只有 ddgs 返回空/全 error 时才走 MX；`14_moat` 走 `/query`（5 个子查询归一成 1 条合并问题）；其余（17_sentiment / 18_trap / 15_events / 3_macro / 8_materials / 13_policy autofill）走 `/news-search`（同只票的多个平台/信号查询归一成“{名} 最新消息”）。额度保护：news-search 每日上限 60 次、`/query` enrichment 每日上限 20 次（环境变量 `UZI_MX_NEWS_DAILY_CAP` / `UZI_MX_QUERY_ENRICH_DAILY_CAP` 可调）；计数 + 调用日志在 `.cache/_global/mx_fallback_usage.json`（只记次数与 query）；同一 query 30 分钟内只记一次费；另加 `mx_fallback_memo.json`（30 分钟解析结果共享缓存，`STOCK_NO_CACHE=1` 也能去重——实测护城河第二遍 0 次新调用）。用量日期按北京时间切分。
+  - `lib/data_source_registry.py`：`DIM_ROUTES` 登记 mx_news/mx_query 兜底（14_moat 备用 mx_query；17_sentiment / 18_trap / 15_events / 3_macro / 7_industry / 8_materials / 9_futures / 13_policy 备用 mx_news）。14_moat 的 `skip_when_search_dead` 保持 True（搜索含兜底全死时仍跳过）。
+  - `tests/test_mx_fallback.py`（新增）：13 个测试（解析、归一化、额度、ddgs 优先、分流、路由表），fake MXClient，不产生真实调用。
+- 冒烟（常山北明 000158，真实 MX 调用）：护城河不再跳过，得分 intangible 6 / switching 6 / network 6 / scale 7（发明专利 31 个、公司亮点经营优势等真实内容）；舆情热度 100、乐观 67%、6 平台各 4 条；杀猪盘 🟢 安全 9 分、1/8 信号（老师/股神人设推广，medium）。三维共用 2 次 MX 兜底调用（`/query` 1 次 + news-search 1 次，按用量文件去重后计）。
+- 额度：本次探针 4 次真实调用（1 次预探 + 3 次批量探针）；冒烟因 `STOCK_NO_CACHE=1` 绕过 MXClient 缓存，实际 API 调用约 25–30 次（含 6 次 fetch_basic 快照），属测试期多耗，memo 落地后同样条件重跑护城河第二遍为 0 次新调用（已验证）。预计正常全量刷新 10 只票：兜底 `/query` 10 次 + news-search 10 次 = 20 次/天；面板估值/基础另约 15–20 次 `/query`；合计 `/query` 约 25–30/150，news 约 10/150，均在额度内。
+- 已知局限：news-search 归一后舆情 6 平台拿到同一批新闻（平台特异性丢失，热度易饱和——热股本来也饱和）；杀猪盘信号靠新闻正负词，部分覆盖，社交媒体喊单信号拿不到；3_macro/13_policy 通用查询走各自 news-search，不与个股新闻共享；多实体合并未落地（见上）。
+- 测试：`py_compile` 通过；`test_mx_fallback` 13/13 PASS；`test_a_share_swing` 6/6 PASS；`test_source_routing` 9/10（`test_process_runner_lane_limits` 偶发失败，spawn 开销导致的相对耗时断言波动，同代码复跑中 10/10 PASS，与本次改动无关——本次未动 process_runner/collect 计时逻辑）。
+
 ## 2026-12-01 · 晚间：数据源按比例分流实施记录（用户已点头，一步到位改完，未提交）
 
 - 实施范围：只改分流相关的文件与测试，未动 `lib/a_share_swing.py` 的评审团与仓位规则，未动跑分逻辑。缓存 TTL 未改（`fetch_basic` 60 秒、妙想 30 分钟）。

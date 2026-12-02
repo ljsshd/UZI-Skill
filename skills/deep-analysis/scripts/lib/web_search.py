@@ -1,7 +1,8 @@
 """Unified web search wrapper with caching + fallback chain.
 
 Primary: ddgs (DuckDuckGo) — free, no key, works in China via proxy
-Fallback: (future) Tavily / Serper if API keys present
+Fallback: MX 妙想（/query 护城河 + /news-search 新闻）when ddgs returns
+nothing (v2.15.2 · ddgs 在本机已死，见 _mx_news_search / _mx_query_snippets)
 
 All searches go through lib/cache.py so repeated queries are cheap (12h TTL).
 """
@@ -18,6 +19,13 @@ try:
     _DDGS_OK = True
 except ImportError:
     _DDGS_OK = False
+
+try:
+    from lib.mx_api import MXClient as _MXClient
+    _MX_OK = True
+except ImportError:
+    _MXClient = None
+    _MX_OK = False
 
 
 _SEARCH_TTL = 12 * 60 * 60  # 12h — news can update but we don't need bleeding edge
@@ -143,6 +151,416 @@ def _ddg_search(query: str, max_results: int = 10, region: str = "cn-zh") -> lis
         return [{"error": f"ddgs: {type(e).__name__}: {str(e)[:120]}"}]
 
 
+# ═══════════════════════════════════════════════════════════════
+# v2.15.2 · 妙想 MX 兜底（ddgs 在本机已死 · 用户 2026-12-02 批准）
+# ═══════════════════════════════════════════════════════════════
+# ddgs 在本机修不通：库之前漏装（已补装 ddgs 9.16.1）；装好后它的 primp
+# 客户端不走系统代理，直连 DNS 失败；DuckDuckGo 对本机出口 IP 返回 202
+# 机器人验证页；ddgs 9.16.1 里 bing/google/yandex 引擎被上游禁用。
+# search() / search_trusted() 保持 ddgs 优先（别的机器上 ddgs 能用时
+# 行为不变），只有 ddgs 返回空或全是 error 时才走 MX 兜底：
+#   14_moat → MX /query（每只票只问 1 条合并问题）
+#   其余（17_sentiment / 18_trap / 15_events / 3_macro / 8_materials /
+#   13_policy autofill）→ MX /news-search（资讯搜索 skill，独立 150/天）
+# 额度保护：news-search 每日上限默认 60 次，/query enrichment 每日上限
+# 默认 20 次（估值/基础数据优先，额度用完 enrichment 跳过）；计数 + 调用
+# 日志存在 .cache/_global/mx_fallback_usage.json（只记次数与 query，不记
+# 业务数据）。MXClient 自带 30 分钟文件缓存，同一 query 30 分钟内只产生
+# 一次真实调用；用量文件按 query 记最近一次调用时间，30 分钟内重复
+# query 不重复计费。
+import fcntl as _fcntl
+import json as _json
+import re as _re
+from datetime import date as _date
+
+_MX_CACHE_WINDOW_SEC = 30 * 60  # 与 MXClient 缓存 TTL 对齐
+
+
+def _mx_news_cap() -> int:
+    try:
+        return int(os.environ.get("UZI_MX_NEWS_DAILY_CAP", "60"))
+    except ValueError:
+        return 60
+
+
+def _mx_query_enrich_cap() -> int:
+    try:
+        return int(os.environ.get("UZI_MX_QUERY_ENRICH_DAILY_CAP", "20"))
+    except ValueError:
+        return 20
+
+
+def _mx_usage_path():
+    from pathlib import Path
+    override = os.environ.get("UZI_MX_USAGE_FILE")
+    if override:
+        return Path(override)
+    return Path(".cache/_global/mx_fallback_usage.json")
+
+
+def _mx_today() -> str:
+    """用量按北京时间日期切分（容器时钟是 UTC，直接用 date.today() 会在
+    每天 00:00–08:00 CST 错一天）。"""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    except Exception:
+        return _date.today().isoformat()
+
+
+def _mx_usage_fresh() -> dict:
+    return {
+        "date": _mx_today(),
+        "news": {"count": 0, "queries": {}},
+        "query_enrich": {"count": 0, "queries": {}},
+        "log": [],
+    }
+
+
+def _mx_usage_load() -> dict:
+    path = _mx_usage_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = _json.load(f)
+        if isinstance(data, dict) and data.get("date") == _mx_today():
+            data.setdefault("news", {"count": 0, "queries": {}})
+            data.setdefault("query_enrich", {"count": 0, "queries": {}})
+            data.setdefault("log", [])
+            return data
+    except Exception:
+        pass
+    return _mx_usage_fresh()
+
+
+def _mx_usage_save(data: dict) -> None:
+    path = _mx_usage_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump(data, f, ensure_ascii=False)
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _mx_usage_allows(skill: str, query: str) -> tuple[bool, bool]:
+    """是否允许一次 MX 调用。(allowed, 是否已在 30 分钟窗口内计过费）"""
+    import time as _time
+    cap = _mx_news_cap() if skill == "news" else _mx_query_enrich_cap()
+    now = _time.time()
+    data = _mx_usage_load()
+    bucket = data.get(skill) or {"count": 0, "queries": {}}
+    last = (bucket.get("queries") or {}).get(query)
+    if last is not None and now - float(last) < _MX_CACHE_WINDOW_SEC:
+        return True, True
+    if int(bucket.get("count", 0)) >= cap:
+        return False, False
+    return True, False
+
+
+def _mx_usage_record(skill: str, query: str, n_items: int) -> None:
+    """成功调用后记费（30 分钟窗口内同一 query 只记一次）。写失败不阻塞采集。"""
+    import time as _time
+    now = _time.time()
+    path = _mx_usage_path()
+    lock_path = path.with_suffix(".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as lock_f:
+            _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
+            data = _mx_usage_load()
+            data.setdefault(skill, {"count": 0, "queries": {}})
+            bucket = data[skill]
+            last = (bucket.get("queries") or {}).get(query)
+            if last is not None and now - float(last) < _MX_CACHE_WINDOW_SEC:
+                return
+            bucket["count"] = int(bucket.get("count", 0)) + 1
+            bucket.setdefault("queries", {})[query] = now
+            bucket["queries"] = {
+                q: ts for q, ts in bucket["queries"].items()
+                if now - float(ts) < 24 * 3600
+            }
+            log = data.setdefault("log", [])
+            log.append({
+                "ts": _time.strftime("%H:%M:%S", _time.localtime(now)),
+                "skill": skill, "query": query[:80], "items": n_items,
+            })
+            data["log"] = log[-100:]
+            _mx_usage_save(data)
+    except Exception:
+        pass
+
+
+def get_mx_fallback_usage() -> dict:
+    """让 fetcher / review 能查 MX 兜底用量."""
+    return _mx_usage_load()
+
+
+def _mx_memo_path():
+    from pathlib import Path
+    override = os.environ.get("UZI_MX_USAGE_FILE")
+    if override:
+        return Path(override).with_suffix(".memo.json")
+    return Path(".cache/_global/mx_fallback_memo.json")
+
+
+def _mx_memo_get(skill: str, query: str):
+    """30 分钟内同一 (skill, query) 的已解析结果；命中则不再调 MXClient。
+
+    让去重不依赖 MXClient 的文件缓存——STOCK_NO_CACHE=1 会绕过它，
+    没有这层 memo，护城河 5 个子查询 / 舆情 6 个平台查询会各发一次
+    真实调用，额度统计也会失真。
+    """
+    import time as _time
+    path = _mx_memo_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = _json.load(f)
+        entry = (data.get("queries") or {}).get(f"{skill}\n{query}")
+        if entry and _time.time() - float(entry.get("ts", 0)) < _MX_CACHE_WINDOW_SEC:
+            items = entry.get("items") or []
+            if items:
+                return list(items)
+    except Exception:
+        pass
+    return None
+
+
+def _mx_memo_put(skill: str, query: str, items: list) -> None:
+    """写 memo（失败不阻塞采集）。"""
+    import time as _time
+    path = _mx_memo_path()
+    lock_path = path.with_suffix(".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as lock_f:
+            _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = _json.load(f)
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            now = _time.time()
+            queries = data.setdefault("queries", {})
+            queries[f"{skill}\n{query}"] = {"ts": now, "items": items}
+            data["queries"] = {k: v for k, v in queries.items()
+                               if now - float(v.get("ts", 0)) < _MX_CACHE_WINDOW_SEC}
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                _json.dump(data, f, ensure_ascii=False)
+            tmp.replace(path)
+    except Exception:
+        pass
+
+
+# ── query 归一化 ──────────────────────────────────────────────
+
+_SITE_CLAUSE_RE = _re.compile(r"^\s*\((?:site:[^)]+)\)\s*")
+_SITE_TOKEN_RE = _re.compile(r"site:[^\s\)]+")
+_PLATFORM_PREFIXES = ("知乎", "微博", "小红书", "大V", "股吧", "雪球", "抖音", "快手", "B站")
+_GENERIC_FIRST_TOKENS = {
+    "中国", "行业", "国家", "政策", "利率", "宏观", "市场", "最新", "公告",
+    "事件", "业绩", "合同", "监管", "补贴", "税收", "大宗", "商品", "期货",
+    "原材料", "成本", "增速", "规模", "渗透率", "上下游", "套保", "货币政策",
+    "降息", "汇率", "地缘",
+}
+
+
+def _strip_search_operators(query: str) -> str:
+    """去掉 ddgs 的 site: 限定（MX 不认这种语法）。"""
+    q = _SITE_CLAUSE_RE.sub("", query or "")
+    q = _SITE_TOKEN_RE.sub("", q)
+    return _re.sub(r"\s+", " ", q).strip()
+
+
+def _extract_stock_name(query: str) -> str:
+    """从搜索 query 里抽股票名（护城河/舆情/杀猪盘/事件查询都以名字开头）。
+
+    抽不到返回 ""（如宏观通用查询 "2026 中国 利率 ..."）。
+    """
+    q = _strip_search_operators(query)
+    for w in _PLATFORM_PREFIXES:
+        if q.startswith(w):
+            q = q[len(w):].strip()
+            break
+    if not q:
+        return ""
+    tok = q.split(" ")[0].replace("上市公司", "")
+    if tok in _GENERIC_FIRST_TOKENS:
+        return ""
+    if not 2 <= len(tok) <= 6:
+        return ""
+    if not tok.replace("·", "").isalpha():
+        return ""
+    return tok
+
+
+def _mx_news_query(query: str) -> str:
+    """news-search 归一化：同只票的多个平台/信号查询合并成 1 条，省额度。"""
+    name = _extract_stock_name(query)
+    if name:
+        return f"{name} 最新消息"
+    return _strip_search_operators(query)
+
+
+def _mx_moat_question(query: str) -> str:
+    """护城河合并问题：每只票只问 1 条（MXClient 30 分钟缓存去重）。"""
+    name = _extract_stock_name(query)
+    if name:
+        return f"{name} 护城河 核心竞争力 品牌壁垒 专利 市场份额 客户粘性 研发投入"
+    return _strip_search_operators(query)
+
+
+# ── MX 响应解析 ─────────────────────────────────────────────
+
+def _parse_mx_news(result: dict) -> list[dict]:
+    """news-search 响应 → {title, body, url, source: mx_news, date, authority}."""
+    if not isinstance(result, dict) or result.get("error"):
+        return []
+    data = result.get("data") or {}
+    inner = data.get("data") or {}
+    sr = inner.get("llmSearchResponse") or {}
+    items = sr.get("data") or []
+    if not isinstance(items, list):
+        items = []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        title = (it.get("title") or "").strip()
+        body = (it.get("content") or it.get("body") or it.get("summary") or "").strip()
+        if not title and not body:
+            continue
+        out.append({
+            "title": title,
+            "body": body,
+            "url": it.get("url") or "",
+            "source": "mx_news",
+            "date": it.get("date") or "",
+            "authority": it.get("authorityLevel") or "",
+        })
+    return out
+
+
+def _parse_mx_query_snippets(result: dict, max_snippets: int = 3) -> list[dict]:
+    """MX /query 响应 → {title, body, url: "", source: mx_query}。
+
+    取 dataTableDTOList 每个 dto 的 title + table 文本（用 nameMap 给数值
+    字段加标签，如“发明专利个数：31”）；公司亮点 dto 的 company_highlight /
+    company_base_info 是护城河主内容。
+    """
+    if not isinstance(result, dict) or result.get("error"):
+        return []
+    data = result.get("data") or {}
+    inner = data.get("data") or {}
+    sr = inner.get("searchDataResultDTO") or {}
+    dtos = sr.get("dataTableDTOList") or []
+    out = []
+    for dto in dtos:
+        if not isinstance(dto, dict):
+            continue
+        title = (dto.get("title") or dto.get("entityName") or "").strip()
+        table = dto.get("table") or {}
+        name_map = dto.get("nameMap") or {}
+        if isinstance(name_map, list):
+            name_map = {str(i): v for i, v in enumerate(name_map)}
+        parts = []
+        if isinstance(table, dict):
+            for key, values in table.items():
+                if key == "headName":
+                    continue
+                label = name_map.get(key) or name_map.get(str(key)) or ""
+                if isinstance(values, list):
+                    vals = [str(v).strip() for v in values
+                            if str(v).strip() and str(v).strip() != "-"]
+                    if not vals:
+                        continue
+                    seen: list[str] = []
+                    for v in vals:
+                        if v not in seen:
+                            seen.append(v)
+                    text = " / ".join(seen)
+                elif isinstance(values, str) and values.strip():
+                    text = values.strip()
+                else:
+                    continue
+                parts.append(f"{label}：{text}" if label else text)
+        body = " ".join(parts)
+        if not title and not body:
+            continue
+        out.append({
+            "title": title[:100],
+            "body": body[:600],
+            "url": "",
+            "source": "mx_query",
+        })
+        if len(out) >= max_snippets:
+            break
+    return out
+
+
+# ── MX 兜底入口 ─────────────────────────────────────────────
+
+def _mx_news_search(query: str, max_results: int = 10) -> list[dict]:
+    """MX /news-search 兜底（资讯搜索 skill）。失败返回 [{"error": ...}]。"""
+    if not _MX_OK or _MXClient is None:
+        return [{"error": "mx_news: lib.mx_api 不可用"}]
+    nq = _mx_news_query(query)
+    if not nq:
+        return [{"error": "mx_news: 空查询"}]
+    memo = _mx_memo_get("news", nq)
+    if memo is not None:
+        return memo[:max_results]
+    allows, _already = _mx_usage_allows("news", nq)
+    if not allows:
+        return [{"error": f"mx_news: 今日额度已用完（上限 {_mx_news_cap()} 次）"}]
+    try:
+        client = _MXClient()
+        if not client.available:
+            return [{"error": "mx_news: MX_APIKEY 未设置"}]
+        result = client.news_search(nq)
+    except Exception as e:
+        return [{"error": f"mx_news: {type(e).__name__}: {str(e)[:120]}"}]
+    items = _parse_mx_news(result)
+    if not items:
+        return [{"error": "mx_news: 未返回新闻"}]
+    _mx_usage_record("news", nq, len(items))
+    _mx_memo_put("news", nq, items)
+    return items[:max_results]
+
+
+def _mx_query_snippets(query: str, max_results: int = 3) -> list[dict]:
+    """MX /query 兜底（金融数据 skill，enrichment 用）。护城河每只票只问 1 条合并问题。"""
+    if not _MX_OK or _MXClient is None:
+        return [{"error": "mx_query: lib.mx_api 不可用"}]
+    mq = _mx_moat_question(query)
+    if not mq:
+        return [{"error": "mx_query: 空查询"}]
+    memo = _mx_memo_get("query_enrich", mq)
+    if memo is not None:
+        return memo[:max_results]
+    allows, _already = _mx_usage_allows("query_enrich", mq)
+    if not allows:
+        return [{"error": f"mx_query: 今日 enrichment 额度已用完（上限 {_mx_query_enrich_cap()} 次）"}]
+    try:
+        client = _MXClient()
+        if not client.available:
+            return [{"error": "mx_query: MX_APIKEY 未设置"}]
+        result = client.query(mq)
+    except Exception as e:
+        return [{"error": f"mx_query: {type(e).__name__}: {str(e)[:120]}"}]
+    items = _parse_mx_query_snippets(result, max_snippets=max_results)
+    if not items:
+        return [{"error": "mx_query: 未返回内容"}]
+    _mx_usage_record("query_enrich", mq, len(items))
+    _mx_memo_put("query_enrich", mq, items)
+    return items
+
+
 # Garbage patterns — dictionary/wikipedia pages about Chinese characters, not stock data
 _GARBAGE_PATTERNS = [
     "拼音", "汉语", "通用规范汉字", "常用字", "甲骨文", "部首",
@@ -157,13 +575,16 @@ def _is_garbage_result(r: dict) -> bool:
     return sum(1 for p in _GARBAGE_PATTERNS if p in text) >= 2
 
 
-def search(query: str, max_results: int = 10, cache_key_prefix: str = "ws") -> list[dict]:
+def search(query: str, max_results: int = 10, cache_key_prefix: str = "ws",
+           dim_key: str | None = None) -> list[dict]:
     """Perform a cached web search. Returns list of {title, body, url, source}.
 
     Includes a quality filter to remove dictionary/Wikipedia garbage results
     that match Chinese character definitions instead of stock analysis.
 
     v2.10.1 · 命中 cache 的不占预算；未命中 cache 时检查 UZI_DDG_BUDGET 预算。
+    v2.15.2 · ddgs 返回空/全 error 时走 MX 兜底（dim_key="14_moat" 走 /query，
+    其余走 /news-search）；ddgs 正常时行为不变。兜底结果同样进 12h 缓存。
     """
     key = f"{cache_key_prefix}__{query[:100]}__n{max_results}"
 
@@ -176,7 +597,21 @@ def search(query: str, max_results: int = 10, cache_key_prefix: str = "ws") -> l
             return [{"_budget_exceeded": True,
                      "body": "全局 ddgs 预算已用尽（UZI_DDG_BUDGET），agent 请用 cached / hardcoded 数据"}]
         _budget_mark_used()
-        return _ddg_search(query, max_results=max_results)
+        ddgs_results = _ddg_search(query, max_results=max_results)
+        usable = [r for r in ddgs_results
+                  if "error" not in r and (r.get("title") or r.get("body"))]
+        if usable:
+            return ddgs_results
+        # ddgs 空 / 全 error → MX 兜底（护城河走 /query，其余走 /news-search）
+        if dim_key == "14_moat":
+            mx_results = _mx_query_snippets(query, max_results=max_results)
+        else:
+            mx_results = _mx_news_search(query, max_results=max_results)
+        mx_usable = [r for r in mx_results
+                     if "error" not in r and (r.get("title") or r.get("body"))]
+        if mx_usable:
+            return mx_results
+        return ddgs_results
 
     raw = cached("_global", key, _fetcher, ttl=_SEARCH_TTL)
     return [r for r in raw if not _is_garbage_result(r) and not r.get("_budget_exceeded")]
@@ -211,13 +646,15 @@ def search_trusted(
     if extra_sites:
         domains = tuple(list(domains) + list(extra_sites))
     if not domains:
-        return search(query, max_results=max_results)
+        return search(query, max_results=max_results, dim_key=dim_key)
     # 截断到 max_sites
     domains = domains[:max_sites]
     site_clause = " OR ".join(f"site:{d}" for d in domains)
     combined = f"({site_clause}) {query}"
     # 独立 cache_key_prefix，避免和普通 search 撞 cache
-    return search(combined, max_results=max_results, cache_key_prefix=f"wst_{dim_key}")
+    # dim_key 透传给 search()：ddgs 失效时 MX 兜底按维分流（14_moat 走 /query）
+    return search(combined, max_results=max_results, cache_key_prefix=f"wst_{dim_key}",
+                  dim_key=dim_key)
 
 
 def search_multi(queries: list[str], per_query: int = 5) -> dict[str, list[dict]]:
