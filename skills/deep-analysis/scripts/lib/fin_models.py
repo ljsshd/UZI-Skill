@@ -479,11 +479,19 @@ def quick_lbo(
     hold_years: int = 5,
     ebitda_growth: float = 0.08,
     interest_rate: float = 0.06,
+    max_debt_share: float = 0.6,
 ) -> dict:
     """Private-equity style quick LBO test.
 
     Tells you if a PE buyer could earn a 20%+ IRR buying this stock today
     using standard leverage. Useful as a 'cross-check' valuation anchor.
+
+    Entry price is the REAL market price: entry EV = market cap + net debt
+    (what a buyer actually pays for the whole company). The old code priced
+    entry at a fixed 8x EBITDA, which made IRR ~22% for every company
+    regardless of valuation — the deal assumptions were fixed and EBITDA
+    cancelled out of the MOIC/IRR math. If no market cap is available, it
+    falls back to 8x EBITDA and flags entry_ev_estimated=True.
     """
     # Infer EBITDA from features or approximate
     ebitda = _num(features.get("ebitda_yi"))
@@ -494,9 +502,27 @@ def quick_lbo(
         ni = rev * nm
         ebitda = ni / 0.6 if ni > 0 else rev * 0.15
 
-    entry_ev = entry_multiple * ebitda
-    entry_debt = debt_multiple * ebitda
+    # Real entry price: market cap + net debt (what a buyer pays).
+    mcap = _num(features.get("market_cap_yi"))
+    net_debt = _num(features.get("total_debt_yi")) - _num(features.get("cash_yi"))
+    entry_ev_estimated = False
+    if mcap > 0:
+        entry_ev = mcap + net_debt
+        if entry_ev <= 0:
+            # Net cash exceeds market cap: floor at market cap.
+            entry_ev = mcap
+    else:
+        # No market data: fall back to the old 8x EBITDA estimate, flagged.
+        entry_ev = entry_multiple * ebitda
+        entry_ev_estimated = True
+
+    # Debt: debt_multiple x EBITDA, capped at max_debt_share of entry EV —
+    # a buyer cannot lever beyond the purchase price. Without the cap, a
+    # cheap company (EV < 5x EBITDA) would show negative equity at entry.
+    entry_debt = min(debt_multiple * ebitda, max_debt_share * entry_ev) if entry_ev > 0 else 0
+    entry_debt = max(0, entry_debt)
     entry_equity = entry_ev - entry_debt
+    leverage_turns = round(entry_debt / ebitda, 1) if ebitda > 0 else 0
 
     # Project EBITDA
     path = []
@@ -522,21 +548,36 @@ def quick_lbo(
     exit_equity = exit_ev - exit_debt
 
     # Returns
-    if entry_equity > 0 and exit_equity > 0:
+    if entry_equity <= 0:
+        moic, irr = 0, 0
+        verdict = "🔴 数据不足，无法测算"
+    elif exit_equity <= 0:
+        moic, irr = 0, -1.0
+        verdict = "🔴 退出时股权归零（入场价过高）"
+    else:
         moic = exit_equity / entry_equity
         irr = (moic ** (1 / hold_years) - 1)
+        verdict = "🟢 PE 买方可赚 20%+ IRR" if irr >= 0.20 else ("🟡 PE 买方 15-20% IRR" if irr >= 0.15 else "🔴 低于 PE 收益门槛")
+    if entry_ev_estimated:
+        verdict += "（入场价为估计）"
+
+    if entry_ev_estimated:
+        step1 = f"Step 1 · 无市值数据，入场 EV 按 {entry_multiple}x EBITDA 估计 = {entry_ev:.1f} 亿"
     else:
-        moic = 0
-        irr = 0
+        step1 = f"Step 1 · 入场 EV {entry_ev:.1f} 亿 = 市值 {mcap:.1f} + 净负债 {net_debt:.1f}"
 
     return {
         "method": "Quick LBO Test",
         "entry_ebitda_yi": round(ebitda, 2),
         "entry_multiple": entry_multiple,
         "entry_ev_yi": round(entry_ev, 2),
+        "entry_ev_estimated": entry_ev_estimated,
+        "entry_ev_basis": "8x EBITDA 估计（无市值）" if entry_ev_estimated else "市值 + 净负债",
+        "entry_market_cap_yi": round(mcap, 2),
+        "net_debt_yi": round(net_debt, 2),
         "entry_debt_yi": round(entry_debt, 2),
         "entry_equity_yi": round(entry_equity, 2),
-        "leverage_turns": debt_multiple,
+        "leverage_turns": leverage_turns,
         "ebitda_path": path,
         "debt_schedule": debt_schedule,
         "exit_ebitda_yi": round(exit_ebitda, 2),
@@ -546,10 +587,10 @@ def quick_lbo(
         "moic": round(moic, 2),
         "irr_pct": round(irr * 100, 1),
         "pass_pe_test": irr >= 0.20,
-        "verdict": "🟢 PE 买方可赚 20%+ IRR" if irr >= 0.20 else ("🟡 PE 买方 15-20% IRR" if irr >= 0.15 else "🔴 低于 PE 收益门槛"),
+        "verdict": verdict,
         "methodology_log": [
-            f"Step 1 · 入场 EBITDA {ebitda:.1f} 亿 × {entry_multiple}x = EV {entry_ev:.1f} 亿",
-            f"Step 2 · {debt_multiple}x 杠杆 → 债 {entry_debt:.1f} 亿 + 股本 {entry_equity:.1f} 亿",
+            step1,
+            f"Step 2 · {leverage_turns}x 杠杆（上限 {max_debt_share*100:.0f}% EV）→ 债 {entry_debt:.1f} 亿 + 股本 {entry_equity:.1f} 亿",
             f"Step 3 · {hold_years} 年 {ebitda_growth*100:.0f}% 成长 → Y{hold_years} EBITDA {exit_ebitda:.1f} 亿",
             f"Step 4 · 退出 {exit_multiple}x × {exit_ebitda:.1f} = {exit_ev:.1f} 亿 EV",
             f"Step 5 · 退出股权 {exit_equity:.1f} 亿 / 入场股权 {entry_equity:.1f} 亿 = {moic:.2f}x MOIC ({irr*100:.1f}% IRR)",

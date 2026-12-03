@@ -4,6 +4,17 @@
 > 目标：只留适合 2-4 周波段的评审团，A 股专用，仓位有体现。
 > 规则：以后每次改动先出方案、等用户同意再改，并记在这里。
 
+## 2026-12-03 · 晚间：LBO 入场价改用真实市值（用户选方案 A，修 22% 恒定值）
+
+- 根因（已核查代码，非猜测）：`lib/fin_models.py` 的 `quick_lbo` 入场 EV 按固定 8x EBITDA 定价，交易假设全是默认值（借 5x、退出 8x、5 年、年增 8%、利率 6%），唯一跟公司有关的 EBITDA 在 MOIC/IRR 里分子分母约掉了，股价/市值根本没进计算——所以每家公司 IRR 都是约 22%，`lib/pipeline/score_fns.py` 的 punchline 只要 DCF 说高估 >10% 且 LBO IRR >20 就印“LBO 测试显示 PE 买方仍能赚 22% IRR”，热股报告里几乎每份都有这句。
+- 改动（只改 `quick_lbo`，不改调用方 `compute_dim_20`、不改 punchline 阈值、不改评分）：
+  - 入场 EV = 市值 + 净负债（`market_cap_yi + total_debt_yi − cash_yi`，三字段 `stock_features.py` 已有，`sanitize_features` 只去 None 值，不会丢）。无市值时回退到旧的 8x EBITDA 估计，并置 `entry_ev_estimated=True`、结论后加“（入场价为估计）”。
+  - 债务 = 5x EBITDA，但上限为入场 EV 的 60%（新参数 `max_debt_share=0.6`），否则便宜公司（EV < 5x EBITDA）入场股本为负。`leverage_turns` 改为实际债/EBITDA（原来固定 5.0）。
+  - 退出仍按 8x Y5 EBITDA；退出股权 ≤0 时 IRR 记 −100%（旧代码记 0%），入场股本 ≤0 时结论“数据不足，无法测算”。
+  - 返回新增 `entry_ev_estimated` / `entry_ev_basis` / `entry_market_cap_yi` / `net_debt_yi`；`methodology_log` Step 1 改写真实入场价构成。报告 LBO 区块（`institutional.py`）读的字段不变，IRR 变负时自动变红。
+- 效果：同样 EBITDA 10 亿，市值 80 亿 IRR 约 21%、市值 400 亿 IRR 约 −26%、市值 500 亿且 EBITDA 只有 1 亿 IRR 约 −56%；公允价（EV=8x EBITDA）仍约 21%，与旧值衔接。热股以后不再印假的“LBO 22%”看多句。
+- 测试：新增 `tests/test_lbo_entry_price.py` 5 个测试（同 EBITDA 不同价 IRR 不同、公允价复现旧值、便宜公司债上限、无市值回退带标记、热股形态 IRR 为负），全部 PASS；`test_loss_making_stock_recovery` / `test_v3_3_2_issue_fixes` 里与 LBO 有关的测试全过（4 个需 pytest fixture 的用例本机无 pytest 跑不了，失败原因是缺 fixture，与本次改动无关）；`test_a_share_swing` 6/6 PASS；`lib/fin_models.py` 末尾 demo：IRR −15.0%（示例公司 EV/EBITDA 约 23x，贵）。
+
 ## 2026-12-02 · 晚间：妙想分流——ddgs 已死维改走 MX（用户已批准，先拿能拿的）
 
 - 背景：ddgs 在本机修不通（库之前漏装，补装 ddgs 9.16.1 后 primp 客户端不走系统代理、直连 DNS 失败；DuckDuckGo 对本机出口 IP 返回 202 机器人验证页；ddgs 9.16.1 里 bing/google/yandex 引擎被上游禁用）。妙想按 skill 分额度：金融数据 `/query` 150/天（面板已在用），资讯搜索 `/news-search` 150/天（此前一次没用过）。
@@ -139,6 +150,6 @@
 
 ## 待办（需另出方案，等同意再改）
 - Serenity A 股化：把美股 InP / AXTI 规则改成 A 股供应链瓶颈清单。
-- DCF / LBO / Comps 等长线机构方法删除或降级，只留催化剂、龙虎榜、杀猪盘。
+- DCF / Comps 等长线机构方法删除或降级，只留催化剂、龙虎榜、杀猪盘。LBO 已于 2026-12-03 按方案 A 修好（入场价改用真实市值，不再恒定 22%），不在删除之列。
 - 22 维里财报 / 估值 / 护城河从主分降成门禁。
 - `investor-cards.json` 只有 51 人、`personas/*.yaml` 只有 51 个，与 66 人不同步；group-h 无 reference 文件。
