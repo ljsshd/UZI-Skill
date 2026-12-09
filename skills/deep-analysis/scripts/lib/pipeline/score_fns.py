@@ -64,30 +64,40 @@ def score_dimensions(raw: dict) -> dict:
     # 1 · 财报
     fin = _get("1_financials")
     roe = _f(fin.get("roe"))
-    last_roe = (fin.get("roe_history") or [0])[-1] if fin.get("roe_history") else roe
+    # None-guard (2026-12-07): roe_history / revenue_history may contain
+    # None entries (e.g. latest ROE not yet published). Drop None entries
+    # so a missing value is treated as missing data, never compared or
+    # used in arithmetic directly (previously: TypeError at last_roe>=15,
+    # whole panel failed for 000656 / 002634).
+    _roe_hist = [x for x in (fin.get("roe_history") or []) if x is not None]
+    roe_missing = fin.get("roe") is None and not _roe_hist
+    last_roe = _f(_roe_hist[-1], roe) if _roe_hist else roe
     net_margin = _f(fin.get("net_margin"))
     health = fin.get("financial_health") or {}
     debt = _f(health.get("debt_ratio"))
-    rev_hist = fin.get("revenue_history") or []
+    rev_hist = [_f(x) for x in (fin.get("revenue_history") or []) if x is not None]
     growth = ((rev_hist[-1] - rev_hist[-2]) / rev_hist[-2] * 100) if len(rev_hist) >= 2 and rev_hist[-2] else 0
     score_1 = 5
-    if last_roe >= 15: score_1 += 2
-    elif last_roe >= 10: score_1 += 1
-    elif last_roe < 5: score_1 -= 2
+    if not roe_missing:
+        if last_roe >= 15: score_1 += 2
+        elif last_roe >= 10: score_1 += 1
+        elif last_roe < 5: score_1 -= 2
     if net_margin >= 15: score_1 += 1
     if growth >= 20: score_1 += 1
     if debt >= 60: score_1 -= 1
     score_1 = max(1, min(10, score_1))
     reasons_pass_1 = []
     reasons_fail_1 = []
-    if last_roe >= 15: reasons_pass_1.append(f"ROE 最新 {last_roe:.1f}%")
+    if roe_missing: reasons_fail_1.append("ROE 数据缺失（最新 ROE 未发布）")
+    elif last_roe >= 15: reasons_pass_1.append(f"ROE 最新 {last_roe:.1f}%")
     elif last_roe < 8: reasons_fail_1.append(f"ROE 最新 {last_roe:.1f}% 偏低")
     if growth >= 20: reasons_pass_1.append(f"营收增速 {growth:.1f}%")
     elif growth < 5: reasons_fail_1.append(f"营收增速 {growth:.1f}% 停滞")
     if debt < 40: reasons_pass_1.append(f"资产负债率 {debt:.0f}% 健康")
     elif debt > 60: reasons_fail_1.append(f"资产负债率 {debt:.0f}% 偏高")
+    _roe_label = "ROE 缺失" if roe_missing else f"ROE {last_roe:.1f}%"
     out["1_financials"] = {"score": score_1, "weight": 5,
-                            "label": f"ROE {last_roe:.1f}% · 营收增速 {growth:+.1f}% · 负债率 {debt:.0f}%",
+                            "label": f"{_roe_label} · 营收增速 {growth:+.1f}% · 负债率 {debt:.0f}%",
                             "reasons_pass": reasons_pass_1, "reasons_fail": reasons_fail_1}
 
     # 2 · K 线
@@ -153,9 +163,9 @@ def score_dimensions(raw: dict) -> dict:
 
     # 6 · 研报
     research = _get("6_research")
-    coverage = research.get("report_count", 0)
+    coverage = int(_f(research.get("report_count"), 0))
     ratings = research.get("rating_distribution") or {}
-    buy_count = sum(v for k, v in ratings.items() if "买入" in str(k) or "增持" in str(k))
+    buy_count = int(sum(_f(v) for k, v in ratings.items() if "买入" in str(k) or "增持" in str(k)))
     score_6 = 5 + min(3, coverage // 5)
     if buy_count >= 10: score_6 += 1
     score_6 = min(10, score_6)
