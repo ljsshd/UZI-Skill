@@ -141,18 +141,40 @@ def _today_incomplete(bar_date):
 
 
 def next_bar(code, market, date):
-    rows = [r for r in daily_rows(code, market)
+    """返回 (bar, source, diag)。diag 记录每个源的尝试结果，
+    失败不再静默吞掉（2026-12-26 Pi 最小版：失败留痕）。"""
+    diag = {"sourcesTried": []}
+    cache_all = daily_rows(code, market)
+    rows = [r for r in cache_all
             if r["date"] > date and not _today_incomplete(r["date"])]
+    diag["sourcesTried"].append(
+        {"source": "cache", "ok": bool(rows),
+         "detail": (f"命中{rows[0]['date']}" if rows else
+                    f"缓存无{date}之后日线（缓存最新"
+                    f"{cache_all[-1]['date'] if cache_all else '空'}）")})
     if rows:
-        return rows[0], "cache"
-    rows = [r for r in tencent_rows(code, market)
+        return rows[0], "cache", diag
+    tx_all = tencent_rows(code, market)
+    rows = [r for r in tx_all
             if r["date"] > date and not _today_incomplete(r["date"])]
+    diag["sourcesTried"].append(
+        {"source": "tencent", "ok": bool(rows),
+         "detail": (f"命中{rows[0]['date']}" if rows else
+                    ("腾讯接口无返回/失败" if not tx_all else
+                     f"腾讯无{date}之后日线（最新{tx_all[-1]['date']}）"))})
     if rows:
-        return rows[0], "tencent"
+        return rows[0], "tencent", diag
     bar = tencent_today(code, market)
-    if bar and bar["date"] > date:
-        return bar, "tencent_today"
-    return None, None
+    ok = bool(bar and bar["date"] > date)
+    diag["sourcesTried"].append(
+        {"source": "tencent_today", "ok": ok,
+         "detail": (f"命中{bar['date']}" if ok else
+                    "腾讯当日行情无次日数据（未收盘/接口失败/日期不符）")})
+    if ok:
+        return bar, "tencent_today", diag
+    diag["reason"] = "；".join(
+        f"{t['source']}:{t['detail']}" for t in diag["sourcesTried"])
+    return None, None, diag
 
 
 def settle(buy, stop, target, bar):
@@ -214,6 +236,16 @@ def collect():
     real = real_buys()
     files = sorted(glob.glob(os.path.join(HIDDEN, "afternoon_2*.json"))
                    + glob.glob(os.path.join(HIDDEN, "afternoon_mx_2*.json")))
+    # 最新评分日：该日未结算是正常待次日，更早日期未结算=真缺口待补
+    all_dates = []
+    for f in files:
+        if "lock" in f:
+            continue
+        try:
+            all_dates.append(json.load(open(f))["date"])
+        except Exception:
+            pass
+    latest_date = max(all_dates) if all_dates else None
     for f in files:
         if "lock" in f:
             continue
@@ -227,14 +259,20 @@ def collect():
             seen.add(key)
             score = s.get("score")
             band = band_of(score)
-            bar, src = (None, None)
+            bar, src, diag = (None, None, None)
             if band != "unscored" and s.get("panel_price"):
-                bar, src = next_bar(s["code"], s.get("market", ""), d["date"])
+                got = next_bar(s["code"], s.get("market", ""), d["date"])
+                bar, src = got[0], got[1]
+                diag = got[2] if len(got) > 2 else None
                 # 次日须紧邻：与评分日相差>5天视为数据缺口未结算
                 if bar:
                     gap = (_date.fromisoformat(bar["date"])
                            - _date.fromisoformat(d["date"])).days
                     if gap > 5:
+                        diag = {"sourcesTried": (diag or {}).get(
+                                    "sourcesTried", []),
+                                "reason": f"次日线{bar['date']}与评分日相差"
+                                          f"{gap}天>5，疑数据缺口，不结算"}
                         bar, src = None, None
             px, why, ret = settle(s.get("panel_price"), s.get("stop"),
                                   s.get("target"), bar)
@@ -249,6 +287,31 @@ def collect():
                 note = "无分数：无面板价/止损/目标，不能同口径结算"
             elif not s.get("panel_price"):
                 note = "有分数但无面板价，不能同口径结算"
+            # 结算状态显式标记（2026-12-26）：settled 已结算 /
+            # awaiting_next_day 最新评分日待次日（正常）/
+            # gap_pending 更早日期应结未结（真缺口待补）/
+            # not_settleable 无分数或无面板价
+            if ret is not None:
+                settle_status = "settled"
+            elif band == "unscored" or not s.get("panel_price"):
+                settle_status = "not_settleable"
+            elif d["date"] == latest_date:
+                settle_status = "awaiting_next_day"
+            else:
+                settle_status = "gap_pending"
+            settle_gap = None
+            if settle_status == "gap_pending":
+                from datetime import datetime, timedelta, timezone
+                settle_gap = {
+                    "detectedAt": datetime.now(
+                        timezone(timedelta(hours=8))).isoformat(
+                            timespec="seconds"),
+                    "reason": (diag or {}).get(
+                        "reason", "次日日线取数失败（无诊断信息）"),
+                    "sourcesTried": (diag or {}).get("sourcesTried", []),
+                }
+                note = (note + "；" if note else "") + \
+                    f"未结算待补：{settle_gap['reason']}"
             out.append({
                 "date": d["date"], "code": s["code"], "name": s.get("name"),
                 "score": score, "coverage": s.get("coverage"),
@@ -265,6 +328,7 @@ def collect():
                 "assumedShares": assumed_shares(s["code"]),
                 "assumedNotional": notional,
                 "settled": ret is not None, "dataSource": src,
+                "settleStatus": settle_status, "settleGap": settle_gap,
                 "realBuy": src_real is not None,
                 "overrideBuy": src_real == "exit_record",
                 # 真买过的票在影子统计里作废（review.py 对账），
@@ -338,6 +402,63 @@ def _unscored(rows):
                     "无面板价/止损/目标，不推算收益"}
 
 
+def _pending(rows):
+    """未结算缺口显式汇总（2026-12-26）：gap_pending=应结未结待补，
+    awaiting_next_day=最新评分日待次日（正常，不算缺口）。"""
+    gaps = [r for r in rows if r.get("settleStatus") == "gap_pending"]
+    awaiting = [r for r in rows
+                if r.get("settleStatus") == "awaiting_next_day"]
+    return {
+        "gapCount": len(gaps),
+        "awaitingNextDayCount": len(awaiting),
+        "gapRows": [{"date": r["date"], "code": r["code"],
+                     "name": r["name"], "score": r["score"],
+                     "band": r["band"],
+                     "reason": (r.get("settleGap") or {}).get("reason"),
+                     "detectedAt": (r.get("settleGap") or {}).get(
+                         "detectedAt")} for r in gaps],
+        "text": (f"{len(gaps)}只未结算待补" if gaps
+                 else "无未结算缺口")
+                + (f"；{len(awaiting)}只待次日结算（最新评分日，正常）"
+                   if awaiting else ""),
+    }
+
+
+def log_settle_failures(rows, hidden=None):
+    """失败留痕只追加日志 hidden_files/ledger_settle_failures.jsonl，
+    按 (评分日,代码,发现日期) 去重，重跑幂等不重复记。返回新增条数。"""
+    hidden = hidden or HIDDEN
+    path = os.path.join(hidden, "ledger_settle_failures.jsonl")
+    seen = set()
+    if os.path.exists(path):
+        for line in open(path):
+            try:
+                e = json.loads(line)
+                seen.add((e.get("date"), e.get("code"),
+                          (e.get("detectedAt") or "")[:10]))
+            except Exception:
+                continue
+    added = 0
+    with open(path, "a") as f:
+        for r in rows:
+            if r.get("settleStatus") != "gap_pending":
+                continue
+            gap = r.get("settleGap") or {}
+            key = (r["date"], r["code"], (gap.get("detectedAt") or "")[:10])
+            if key in seen:
+                continue
+            seen.add(key)
+            f.write(json.dumps(
+                {"date": r["date"], "code": r["code"], "name": r["name"],
+                 "score": r["score"], "band": r["band"],
+                 "detectedAt": gap.get("detectedAt"),
+                 "reason": gap.get("reason"),
+                 "sourcesTried": gap.get("sourcesTried", [])},
+                ensure_ascii=False) + "\n")
+            added += 1
+    return added
+
+
 def summarize(rows):
     scored = [r for r in rows if r["band"] != "unscored"]
     no_real = [r for r in rows if not r.get("realBuy")]
@@ -355,6 +476,7 @@ def summarize(rows):
             "total": len(rows), "scored": len(scored),
             "unscored": len(rows) - len(scored),
             "text": f"{len(rows)}={len(scored)}有分+{len(rows)-len(scored)}打分失败/未评分"},
+        "pendingSettlement": _pending(rows),
         "realBuys": len([r for r in rows if r.get("realBuy")]),
         "overrideBuys": len([r for r in rows if r.get("overrideBuy")]),
         "exclRealBuys": {
@@ -375,6 +497,7 @@ def summarize(rows):
 
 def main():
     rows = sorted(collect(), key=lambda r: (r["date"], r["code"]))
+    log_settle_failures(rows)
     data = {"note": "全样本台账（决策单#6第一步，2026-12-25批准）：下午前10"
                     "全部候选分档>65/60-65/<60，无分数单独计数；只记录不买，"
                     "买入规则不变（>65、14:53、覆盖率>=85%、最多3只）。"
@@ -393,6 +516,12 @@ def main():
              f"样本构成：{s['composition']['text']}；打分失败/未评分桶 "
              f"{s['unscored']['samples']}只（占{s['unscored']['sharePct']}%，"
              f"原因{s['unscored']['reasons']}），留在分母、不计分档胜负、不推算收益。",
+             f"未结算状态：{s['pendingSettlement']['text']}"
+             + ("（" + "、".join(
+                 f"{g['date']} {g['name']} {g['code']}"
+                 for g in s['pendingSettlement']['gapRows']) + "）"
+                if s['pendingSettlement']['gapRows'] else "")
+             + "。缺口原因见各行标注与 ledger_settle_failures.jsonl。",
              "主指标看中位数+胜率；均值受极值影响（<60档尤其），旁看截尾均值/平均盈亏。",
              "置信区间/bootstrap：未提供（未实现，不编造）。", "",
              "| 分档 | 只数 | 已结算 | 胜率(毛) | 中位毛 | 平均毛(极值依赖) | 截尾均值 | 平均盈利 | 平均亏损 | 胜率(净a) | 中位净a | 平均净a | 平均净b(6000比例) | 退出构成 |",
