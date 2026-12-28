@@ -18,6 +18,7 @@ Safety:
   valid closes; the exit code signals the sweep was incomplete).
 - No credentials, no orders, no MX quota use.
 """
+import json
 import os
 import sys
 import time
@@ -30,6 +31,24 @@ import hybrid_common as hc  # noqa: E402
 UA = {"User-Agent": "Mozilla/5.0"}
 MIN_CODES = 4000
 NODES = ("hs_a", "bj_a")
+# Pi方案 2026-12-28 (Taro批准): 失败有限重试, 最多额外2次, 间隔3-5分钟,
+# 每次留痕; 重试只治瞬时失败, 不新增数据源. 环境变量仅供沙盒测试缩短间隔.
+MAX_RETRIES = 2
+RETRY_INTERVAL_SEC = int(os.environ.get("WARM_RETRY_INTERVAL_SEC", "240"))
+ATTEMPT_LOG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "../goals/gametrader-simulated-a-share-trading/hidden_files",
+    "warm_cache_attempts.jsonl")
+
+
+def log_attempt(rec):
+    """Append one attempt trace (time/status/error/result). Never raises."""
+    try:
+        os.makedirs(os.path.dirname(ATTEMPT_LOG), exist_ok=True)
+        with open(ATTEMPT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:  # noqa: BLE001
+        print(f"WARM-LOG-WARN: {str(e)[:100]}")
 
 
 def sweep_sina_spot():
@@ -46,7 +65,13 @@ def sweep_sina_spot():
                 "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
                 "json_v2.php/Market_Center.getHQNodeData",
                 params=params, timeout=45, headers=UA)
-            rows = r.json()
+            try:
+                rows = r.json()
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(
+                    f"sina node={node} page={page} http={r.status_code} "
+                    f"json_parse_failed: {type(e).__name__}: {str(e)[:80]}; "
+                    f"body[:120]={r.text[:120]!r}") from e
             if not isinstance(rows, list) or not rows:
                 break
             for row in rows:
@@ -97,21 +122,50 @@ def main(now=None):
     if not hc.is_trading_day(today, days):
         print(f"WARM-SKIP {today}: non-trading day")
         return 0
-    t0 = time.time()
-    spot = sweep_sina_spot()
-    written = already = 0
-    for code, ohlc in spot.items():
-        if merge_close(code, today, ohlc) == "written":
-            written += 1
-        else:
-            already += 1
-    print(f"WARM {today}: swept {len(spot)} codes, wrote {written}, "
-          f"already cached {already} [{time.time() - t0:.0f}s]")
-    if len(spot) < MIN_CODES:
-        print(f"WARM-FAIL {today}: only {len(spot)} codes (< {MIN_CODES}); "
-              f"sweep incomplete, tomorrow's prefetch cap still applies")
-        return 1
-    return 0
+    # 有限重试: 首跑 + 最多 MAX_RETRIES 次; 每次尝试留痕, 失败仍告警.
+    for attempt in range(1, MAX_RETRIES + 2):
+        started = datetime.now(ZoneInfo("Asia/Shanghai"))
+        t0 = time.time()
+        try:
+            spot = sweep_sina_spot()
+            written = already = 0
+            for code, ohlc in spot.items():
+                if merge_close(code, today, ohlc) == "written":
+                    written += 1
+                else:
+                    already += 1
+            ok = len(spot) >= MIN_CODES
+            log_attempt({
+                "date": today, "attempt": attempt,
+                "startedAt": started.isoformat(timespec="seconds"),
+                "status": "ok" if ok else "incomplete",
+                "swept": len(spot), "written": written,
+                "already": already, "error": None,
+                "seconds": round(time.time() - t0, 1)})
+            print(f"WARM {today}: attempt {attempt} swept {len(spot)} "
+                  f"codes, wrote {written}, already cached {already} "
+                  f"[{time.time() - t0:.0f}s]")
+            if ok:
+                return 0
+            print(f"WARM-FAIL {today}: attempt {attempt} only {len(spot)} "
+                  f"codes (< {MIN_CODES}); sweep incomplete")
+        except Exception as e:  # noqa: BLE001
+            log_attempt({
+                "date": today, "attempt": attempt,
+                "startedAt": started.isoformat(timespec="seconds"),
+                "status": "error", "swept": None, "written": None,
+                "already": None,
+                "error": f"{type(e).__name__}: {str(e)[:300]}",
+                "seconds": round(time.time() - t0, 1)})
+            print(f"WARM-FAIL {today}: attempt {attempt} error: "
+                  f"{type(e).__name__}: {str(e)[:200]}")
+        if attempt <= MAX_RETRIES:
+            print(f"WARM-RETRY {today}: retry {attempt}/{MAX_RETRIES} "
+                  f"in {RETRY_INTERVAL_SEC}s")
+            time.sleep(RETRY_INTERVAL_SEC)
+    print(f"WARM-FAIL {today}: all {MAX_RETRIES + 1} attempts failed; "
+          f"tomorrow's screen falls back to live fetch")
+    return 1
 
 
 if __name__ == "__main__":
