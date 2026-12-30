@@ -28,11 +28,11 @@ type Request struct {
 }
 
 type Gap struct {
-	Code             string `json:"code"`
-	EntryDate        string `json:"entry_date"`
-	ExpectedExitDate string `json:"expected_exit_date"`
+	Code              string `json:"code"`
+	EntryDate         string `json:"entry_date"`
+	ExpectedExitDate  string `json:"expected_exit_date"`
 	ReceivedPriceDate string `json:"received_price_date"`
-	Reason           string `json:"reason"`
+	Reason            string `json:"reason"`
 }
 
 type Result struct {

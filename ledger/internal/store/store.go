@@ -218,7 +218,8 @@ func (s *Store) SaveGap(ctx context.Context, gap settlement.Gap) error {
 	_, err = s.pool.Exec(ctx,
 		`INSERT INTO settlement_gaps
 		 (code, entry_date, expected_exit_date, received_price_date, reason, status)
-		 VALUES ($1, $2, $3, $4, $5, 'OPEN')`,
+		 VALUES ($1, $2, $3, $4, $5, 'OPEN')
+		 ON CONFLICT (code, entry_date, expected_exit_date, received_price_date) WHERE status = 'OPEN' DO NOTHING`,
 		gap.Code, entry, expected, received, gap.Reason,
 	)
 	return err
@@ -283,7 +284,8 @@ func (s *Store) ApplyRepair(ctx context.Context, plan *ingest.Plan) (int, error)
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO settlement_gaps
 			 (code, entry_date, expected_exit_date, received_price_date, reason, status)
-			 VALUES ($1, $2, $3, $4, $5, 'OPEN')`,
+			 VALUES ($1, $2, $3, $4, $5, 'OPEN')
+			 ON CONFLICT (code, entry_date, expected_exit_date, received_price_date) WHERE status = 'OPEN' DO NOTHING`,
 			item.Gap.Code, item.Date, item.ExpectedNextDate, item.ObservedNextDate, item.Gap.Reason,
 		); err != nil {
 			return 0, err

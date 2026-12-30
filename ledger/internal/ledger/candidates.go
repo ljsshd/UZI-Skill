@@ -9,7 +9,7 @@ import (
 const MaxDailyCandidates = 10
 
 var (
-	ErrTooManyCandidates = errors.New("more than 10 daily candidates")
+	ErrTooManyCandidates  = errors.New("more than 10 daily candidates")
 	ErrDuplicateCandidate = errors.New("duplicate candidate for date+code")
 	ErrInvalidCandidate   = errors.New("invalid candidate")
 )

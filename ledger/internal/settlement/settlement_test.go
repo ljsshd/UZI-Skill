@@ -10,10 +10,10 @@ import (
 
 func TestSettlementAcceptsMatchingDate(t *testing.T) {
 	req := Request{
-		Code:       "600000",
-		EntryDate:  "2026-12-25",
-		PriceDate:  "2026-12-28",
-		ExitPrice:  ledger.Money(1050),
+		Code:        "600000",
+		EntryDate:   "2026-12-25",
+		PriceDate:   "2026-12-28",
+		ExitPrice:   ledger.Money(1050),
 		TradeStatus: "CONFIRMED",
 	}
 	res, err := Validate(req, calendar.Builtin())

@@ -12,6 +12,7 @@ import (
 
 	"ledger/internal/config"
 	"ledger/internal/ledger"
+	"ledger/internal/query"
 	"ledger/internal/settlement"
 )
 
@@ -19,10 +20,17 @@ import (
 // configured: write endpoints must return 503, never pretend success.
 type Backend interface {
 	Ping(ctx context.Context) error
+	SchemaVersion(ctx context.Context) (int, error)
 	FindReceipt(ctx context.Context, source, key string) (contentHash string, found bool, err error)
 	SaveCandidates(ctx context.Context, source, key, contentHash string, cands []ledger.Candidate) error
 	SaveSettlement(ctx context.Context, source, key, contentHash string, req settlement.Request) error
 	SaveGap(ctx context.Context, gap settlement.Gap) error
+	ConfirmEntry(ctx context.Context, in query.EntryInput) (query.EntryRecord, bool, error)
+	Dashboard(ctx context.Context) (query.Dashboard, error)
+	ListCandidates(ctx context.Context, date, band string, limit int) ([]query.CandidateRow, error)
+	ListPositions(ctx context.Context, status string, limit int) ([]query.PositionRow, error)
+	ListGaps(ctx context.Context, status string, limit int) ([]query.GapRow, error)
+	ListAudits(ctx context.Context, limit int) ([]query.AuditRow, error)
 }
 
 type CandidatesBatchRequest struct {
@@ -49,7 +57,21 @@ func NewRouter(cfg config.Config, backend Backend) *gin.Engine {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "database": "unavailable"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "ok"})
+		v, err := backend.SchemaVersion(ctx)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "database": "unavailable"})
+			return
+		}
+		if v != config.ExpectedSchemaVersion {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"status":                  "not_ready",
+				"database":                "schema_mismatch",
+				"schema_version":          v,
+				"expected_schema_version": config.ExpectedSchemaVersion,
+			})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "ok", "schema_version": v})
 	})
 	r.GET("/version", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"service": "ledger", "version": cfg.Version})
@@ -62,6 +84,24 @@ func NewRouter(cfg config.Config, backend Backend) *gin.Engine {
 	})
 	api.POST("/settlements/submit", func(c *gin.Context) {
 		handleSettlement(c, backend, cfg)
+	})
+	api.POST("/entries/confirm", func(c *gin.Context) {
+		handleEntryConfirm(c, backend, cfg)
+	})
+	api.GET("/dashboard", func(c *gin.Context) {
+		handleDashboard(c, backend)
+	})
+	api.GET("/candidates", func(c *gin.Context) {
+		handleCandidatesList(c, backend)
+	})
+	api.GET("/positions", func(c *gin.Context) {
+		handlePositionsList(c, backend)
+	})
+	api.GET("/gaps", func(c *gin.Context) {
+		handleGapsList(c, backend)
+	})
+	api.GET("/audits", func(c *gin.Context) {
+		handleAuditsList(c, backend)
 	})
 	return r
 }
@@ -175,8 +215,19 @@ func handleSettlement(c *gin.Context, backend Backend, cfg config.Config) {
 	res, err := settlement.Validate(req, cal)
 	if err != nil {
 		if errors.Is(err, settlement.ErrSettlementDateMismatch) && res.Gap != nil {
-			if backend != nil {
-				_ = backend.SaveGap(c.Request.Context(), *res.Gap)
+			if backend == nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{
+					"error":   "database_unavailable",
+					"message": "no database configured; settlement gap not recorded",
+				})
+				return
+			}
+			if saveErr := backend.SaveGap(c.Request.Context(), *res.Gap); saveErr != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{
+					"error":   "database_unavailable",
+					"message": saveErr.Error(),
+				})
+				return
 			}
 			c.JSON(http.StatusUnprocessableEntity, gin.H{
 				"status":             "rejected",

@@ -18,11 +18,11 @@ var ErrPlanHashMismatch = errors.New("repair plan_hash mismatch")
 var ErrInvalidPlan = errors.New("invalid repair plan")
 
 type GapSpec struct {
-	Code              string `json:"code"`
-	EntryDate         string `json:"entry_date"`
-	ExpectedExitDate  string `json:"expected_exit_date"`
-	ReceivedNextDate  string `json:"received_next_date"`
-	Reason            string `json:"reason"`
+	Code             string `json:"code"`
+	EntryDate        string `json:"entry_date"`
+	ExpectedExitDate string `json:"expected_exit_date"`
+	ReceivedNextDate string `json:"received_next_date"`
+	Reason           string `json:"reason"`
 }
 
 type PlanItem struct {
@@ -38,11 +38,11 @@ type PlanItem struct {
 }
 
 type Plan struct {
-	Version     string     `json:"version"`
-	FileSHA256  string     `json:"file_sha256"`
-	CalendarID  string     `json:"calendar_id"`
-	Items       []PlanItem `json:"items"`
-	PlanHash    string     `json:"plan_hash"`
+	Version    string     `json:"version"`
+	FileSHA256 string     `json:"file_sha256"`
+	CalendarID string     `json:"calendar_id"`
+	Items      []PlanItem `json:"items"`
+	PlanHash   string     `json:"plan_hash"`
 }
 
 // ComputePlanHash hashes canonical JSON of the plan with plan_hash blanked.

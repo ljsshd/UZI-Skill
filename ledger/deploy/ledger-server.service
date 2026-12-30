@@ -9,6 +9,8 @@ User=ledger
 Group=ledger
 WorkingDirectory=/opt/ledger
 EnvironmentFile=/etc/ledger/ledger.env
+# Explicit loopback bind unless ledger.env overrides LEDGER_ADDR.
+Environment=LEDGER_ADDR=127.0.0.1:8080
 ExecStart=/opt/ledger/bin/ledger-server
 Restart=always
 RestartSec=3

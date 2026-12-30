@@ -23,6 +23,17 @@ func main() {
 			// and write endpoints return 503 until DB is available.
 			log.Printf("WARNING: database unavailable, starting without DB: %v", err)
 		} else {
+			vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			version, verr := st.SchemaVersion(vctx)
+			vcancel()
+			if verr != nil {
+				st.Close()
+				log.Fatalf("ERROR: schema version check failed; refusing to serve without migration verification: %v", verr)
+			}
+			if version < config.ExpectedSchemaVersion {
+				st.Close()
+				log.Fatalf("ERROR: database schema version %d is older than expected %d; run migrations (no auto-migrate, refusing traffic)", version, config.ExpectedSchemaVersion)
+			}
 			defer st.Close()
 			backend = st
 		}

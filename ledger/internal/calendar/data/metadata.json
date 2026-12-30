@@ -1,0 +1,10 @@
+{
+  "id": "builtin-1990-2027",
+  "version": "v1",
+  "source": "calendar.json",
+  "coverage_start": "1990-12-19",
+  "coverage_end": "2027-12-31",
+  "trading_day_count": 9040,
+  "csv_sha256": "5592b553198a756090b2c8a7cbec118d201906e99b29a2f8ffb2b8a67916a3b4",
+  "generated_from": "scripts/gen_calendar.py (Python standard library) generated from calendar.json; CSV is UTF-8 with one YYYY-MM-DD per line"
+}
