@@ -42,7 +42,7 @@ FETCHER_MAP = [
     ("fetch_peers",           "4_peers",        lambda t, r: (t,)),
     ("fetch_chain",           "5_chain",        lambda t, r: (t,)),
     ("fetch_research",        "6_research",     lambda t, r: (t,)),
-    ("fetch_industry",        "7_industry",     lambda t, r: (r.get("0_basic", {}).get("data", {}).get("industry", "") or "综合",)),
+    ("fetch_industry",        "7_industry",     lambda t, r: ((r.get("0_basic", {}).get("data") or {}).get("industry"),)),
     ("fetch_materials",       "8_materials",    lambda t, r: (t,)),
     ("fetch_futures",         "9_futures",      lambda t, r: ((r.get("0_basic", {}).get("data") or {}).get("industry") or "综合",
                                                               (r.get("8_materials", {}).get("data") or {}).get("materials_detail") or None,)),
@@ -276,6 +276,10 @@ def collect_raw_data(ticker: str, max_workers: int = 6, resume: bool = True) -> 
                 return False
         if not isinstance(d, dict):
             return False
+        if dim_key == "2_kline":
+            from lib.kline_quality import usable_kline_snapshot
+            if not usable_kline_snapshot(d.get("data")):
+                return False
         return bool(d.get("data")) and not d.get("_timeout") and not d.get("error")
 
     # ── Wave 1: fetch_basic (串行, 后续 fetcher 依赖它拿 industry) ──
