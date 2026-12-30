@@ -14,6 +14,7 @@ import (
 	"ledger/internal/ledger"
 	"ledger/internal/query"
 	"ledger/internal/settlement"
+	"ledger/internal/webui"
 )
 
 // Backend is implemented by internal/store.Store. A nil Backend means no DB is
@@ -103,6 +104,8 @@ func NewRouter(cfg config.Config, backend Backend) *gin.Engine {
 	api.GET("/audits", func(c *gin.Context) {
 		handleAuditsList(c, backend)
 	})
+	// Read-only Vue UI (embedded); /api/* misses stay JSON 404 inside webui.
+	r.NoRoute(gin.WrapH(webui.Handler()))
 	return r
 }
 

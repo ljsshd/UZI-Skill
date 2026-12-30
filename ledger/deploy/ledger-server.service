@@ -1,24 +1,48 @@
 [Unit]
 Description=Ledger modular monolith server
-After=network-online.target postgresql.service
-Wants=network-online.target
+After=network-online.target ledger-postgres.service
+Wants=network-online.target ledger-postgres.service
 
 [Service]
 Type=simple
 User=ledger
 Group=ledger
+# Runtime tree is bound to /opt/ledger: bin/ledger-server, ledger.env,
+# trading-loop/, outbox sqlite, etc.
+# Paths: __HOME__ replaced with real $HOME by bootstrap.sh at install.
+# ProtectHome=true hides __HOME__; BindPaths re-exposes only the runtime dir
+# at /opt/ledger (systemd applies BindPaths after ProtectHome mounts, so the
+# combination is self-consistent and avoids ProtectHome/BindPaths conflict).
+BindPaths=__HOME__/workspace/ledger-runtime:/opt/ledger
 WorkingDirectory=/opt/ledger
-EnvironmentFile=/etc/ledger/ledger.env
-# Explicit loopback bind unless ledger.env overrides LEDGER_ADDR.
-Environment=LEDGER_ADDR=127.0.0.1:8080
+# No real credentials live in the repo; this file is generated chmod 600 by
+# bootstrap.sh and filled manually on the host.
+EnvironmentFile=/opt/ledger/ledger.env
+# Explicit loopback bind (matches vite proxy / LEDGER_API_URL port 18080).
+Environment=LEDGER_ADDR=127.0.0.1:18080
 ExecStart=/opt/ledger/bin/ledger-server
-Restart=always
+Restart=on-failure
 RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ledger-server
+
+# Reasonable hardening that does not fight BindPaths:
+# - ProtectSystem=strict makes everything read-only except /opt/ledger is a
+#   bind mount over the runtime dir (still writable for logs if needed via
+#   ReadWritePaths below) and explicit writable paths.
+# - ProtectHome=true works with the BindPaths above.
+# - PrivateTmp keeps /tmp private; server only needs loopback TCP to postgres.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/log/ledger
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=-/var/log/ledger /opt/ledger
 
 [Install]
 WantedBy=multi-user.target

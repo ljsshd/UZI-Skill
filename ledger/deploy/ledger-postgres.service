@@ -1,0 +1,51 @@
+[Unit]
+Description=Ledger PostgreSQL (portable binaries, 127.0.0.1:55432)
+Documentation=file:///var/lib/ledger/README.deploy.md
+After=network.target local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+# Runs as root so run-postgres.sh can idempotently create the ledger user
+# (uid 999) and then drop privileges via setpriv --reuid=999 --regid=65534.
+# bootstrap.sh creates the user beforehand; /etc is read-only under
+# ProtectSystem=strict, so if the user is missing inside systemd the script
+# fails loudly instead of silently initializing anything.
+#
+# Paths: __HOME__ is replaced with the real $HOME by bootstrap.sh at install.
+# BindPaths exposes the portable PG tree read-only at /opt/ledger-pg, the
+# pgdata directory at /var/lib/ledger/pgdata, and the deploy scripts at
+# /opt/ledger/deploy. ProtectHome=true still hides the rest of __HOME__;
+# systemd applies BindPaths after the ProtectHome namespace mounts, so only
+# these explicitly listed paths are re-exposed (self-consistent combo).
+BindReadOnlyPaths=__HOME__/workspace/tools/pg/dist:/opt/ledger-pg
+BindPaths=__HOME__/workspace/ledger-runtime/pgdata:/var/lib/ledger/pgdata
+BindPaths=__HOME__/workspace/ledger-runtime/deploy:/opt/ledger/deploy
+Environment=LEDGER_PGDATA=/var/lib/ledger/pgdata
+Environment=LEDGER_PG_PORT=55432
+# PrivateTmp=true gives a private /tmp; socket lives there (TCP 127.0.0.1 is
+# the stable client endpoint). Override LEDGER_PG_SOCKET_DIR if needed.
+Environment=LEDGER_PG_SOCKET_DIR=/tmp
+ExecStart=/opt/ledger/deploy/run-postgres.sh
+
+Restart=on-failure
+RestartSec=3
+# SIGINT is PostgreSQL's fast/smart shutdown signal; allow checkpoints to finish.
+KillSignal=SIGINT
+TimeoutStopSec=120
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ledger-postgres
+
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/ledger/pgdata
+
+[Install]
+WantedBy=multi-user.target

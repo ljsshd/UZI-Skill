@@ -1,0 +1,6 @@
+# Frontend dependencies and build outputs
+web/node_modules/
+web/dist/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+!internal/webui/dist/

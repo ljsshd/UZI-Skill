@@ -1,0 +1,31 @@
+[Unit]
+Description=Ledger outbox worker (oneshot, thin client)
+After=network-online.target ledger-postgres.service
+Wants=network-online.target ledger-postgres.service
+
+[Service]
+Type=oneshot
+User=ledger
+Group=ledger
+# Runtime tree bound to /opt/ledger; __HOME__ replaced by bootstrap.sh.
+# ProtectHome=true + BindPaths explanation is in ledger-server.service.
+BindPaths=__HOME__/workspace/ledger-runtime:/opt/ledger
+WorkingDirectory=/opt/ledger
+EnvironmentFile=/opt/ledger/ledger.env
+Environment=LEDGER_OUTBOX_PATH=/opt/ledger/ledger_outbox.sqlite3
+# Thin client must be installed at /opt/ledger/trading-loop/ledger_client.py
+# (bootstrap.sh copies it when available). It is NOT wired into live trading
+# scripts; connecting it is pending dual-run approval.
+ExecStart=/usr/bin/python3 /opt/ledger/trading-loop/ledger_client.py worker --once --timeout 5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# SQLite outbox writes live under /opt/ledger.
+ReadWritePaths=/opt/ledger
