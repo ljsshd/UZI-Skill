@@ -1,0 +1,50 @@
+{
+  "rows": [
+    {
+      "date": "2026-12-25",
+      "code": "600000",
+      "name": "浦发银行",
+      "score": 1.25,
+      "coverage": 0.82,
+      "band": "A",
+      "buyPrice": "10.50",
+      "stop": "9.80",
+      "target": "12.00",
+      "nextDate": "2026-12-29",
+      "nextOpen": "10.60",
+      "nextHigh": "11.20",
+      "nextLow": "10.50",
+      "nextClose": "11.00",
+      "exitPrice": "11.00",
+      "exitReason": "next_close",
+      "returnPct": 4.76,
+      "settled": true,
+      "settleStatus": "SETTLED"
+    },
+    {
+      "date": "2026-12-25",
+      "code": "600000",
+      "name": "浦发银行",
+      "score": 1.20,
+      "coverage": 0.80,
+      "band": "A",
+      "buyPrice": "10.50",
+      "stop": "9.80",
+      "target": "12.00",
+      "nextDate": "2026-12-28",
+      "exitPrice": "10.90",
+      "settled": true,
+      "settleStatus": "SETTLED"
+    },
+    {
+      "date": "2026-12-28",
+      "code": "000001",
+      "name": "平安银行",
+      "band": "B",
+      "nextDate": "2026-12-29",
+      "settled": false,
+      "settleStatus": "GAP",
+      "failureReason": "sample unsettled gap"
+    }
+  ]
+}
