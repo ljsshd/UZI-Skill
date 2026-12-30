@@ -24,6 +24,7 @@ from .cache import (
 )
 from .data_source_registry import PE_PB_MISMATCH_THRESHOLD
 from .market_router import Market, TickerInfo, parse_ticker
+from .kline_quality import clean_kline_rows
 
 try:
     import akshare as ak
@@ -930,6 +931,8 @@ def _fetch_basic_hk(ti: TickerInfo) -> dict:
     # v2.6 · QUATERNARY · Tencent qt 兜底（HK price 在前 3 层都缺时常发生）
     if not out.get("price"):
         qt = _fetch_price_tencent_qt("H", code5)
+        if qt.get("name") and not out.get("name"):
+            out["name"] = qt["name"]
         if qt.get("price"):
             out["price"] = qt["price"]
             out["change_pct"] = out.get("change_pct") or qt.get("change_pct")
@@ -966,7 +969,20 @@ def _fetch_basic_us(ti: TickerInfo) -> dict:
 def fetch_kline(ti: TickerInfo, period: str = "daily", start: str = "20240101", adjust: str = "qfq") -> list[dict]:
     """K-line OHLCV. TTL = 5min during day, naturally serves stale-OK after close."""
     key = f"kline__{ti.code}__{period}__{start}__{adjust}"
-    return cached(ti.full, key, lambda: _fetch_kline_impl(ti, period, start, adjust), ttl=TTL_INTRADAY)
+    rows = cached(ti.full, key, lambda: _checked_kline(
+        _fetch_kline_impl(ti, period, start, adjust)), ttl=TTL_INTRADAY)
+    return _checked_kline(rows)
+
+
+def _checked_kline(rows) -> list[dict]:
+    clean = clean_kline_rows(rows)
+    if clean:
+        return clean
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and row.get("_kline_fetch_error"):
+                return [{"_kline_fetch_error": str(row["_kline_fetch_error"])}]
+    return [{"_kline_fetch_error": "No complete and valid OHLC bars from data sources"}]
 
 
 def _fetch_kline_impl(ti: TickerInfo, period: str, start: str, adjust: str) -> list[dict]:
@@ -996,7 +1012,9 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
         try:
             df = _retry(lambda: ak.stock_zh_a_hist(symbol=code, period=period, start_date=start, adjust=adjust), attempts=2)
             if df is not None and len(df) > 0:
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
         except Exception as e:
             errors.append(f"akshare-em: {e}")
 
@@ -1009,7 +1027,9 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                 # Normalize column names to match em format (中文)
                 rename = {"date": "日期", "open": "开盘", "close": "收盘", "high": "最高", "low": "最低", "volume": "成交量", "amount": "成交额"}
                 df = df.rename(columns=rename)
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
         except Exception as e:
             errors.append(f"akshare-sina: {e}")
 
@@ -1037,6 +1057,7 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                     "成交量": float(row[5] or 0), "成交额": float(row[6] or 0),
                     "换手率": float(row[7] or 0), "涨跌幅": float(row[8] or 0),
                 })
+            rows = clean_kline_rows(rows)
             if rows:
                 return rows
         except Exception as e:
@@ -1064,6 +1085,7 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                         "最高": float(parts[3]), "最低": float(parts[4]),
                         "成交量": float(parts[5]), "成交额": float(parts[6]),
                     })
+            rows = clean_kline_rows(rows)
             if rows:
                 return rows
         except Exception as e:
@@ -1084,6 +1106,7 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                     "最低": float(d.get("low", 0)), "收盘": float(d.get("close", 0)),
                     "成交量": float(d.get("volume", 0)),
                 })
+            rows = clean_kline_rows(rows)
             if rows:
                 return rows
         except Exception as e:
@@ -1105,6 +1128,7 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                         "日期": line[0], "开盘": float(line[1]), "收盘": float(line[2]),
                         "最高": float(line[3]), "最低": float(line[4]), "成交量": float(line[5]),
                     })
+            rows = clean_kline_rows(rows)
             if rows:
                 return rows
         except Exception as e:
@@ -1119,6 +1143,7 @@ def _kline_a_share_chain(ti: TickerInfo, period: str, start: str, adjust: str) -
                 "fetch_kline_a", dim="kline", market="A",
                 code=code, period=period, start=start, adjust=adjust,
             )
+            rows = clean_kline_rows(rows)
             if rows:
                 print(f"    [kline] 所有默认源失败，providers/{src} 救场 ({len(rows)} 根)")
                 return rows
@@ -1136,8 +1161,8 @@ def _kline_hk_chain(ti: TickerInfo, period: str, start: str, adjust: str) -> lis
 
     之前只有 ak.stock_hk_hist 一条路径（东财 push2his），GFW/代理丢包时直接 0 根。
     补齐 3 条后备：
-      1. ak.stock_hk_hist       (东财 push2, 原主路径)
-      2. ak.stock_hk_daily      (新浪, 覆盖全部港股, IPO 至今)
+      1. ak.stock_hk_hist_em    (东财; 兼容旧 stock_hk_hist)
+      2. ak.stock_hk_hist_sina  (新浪; 日线兼容旧 stock_hk_daily)
       3. yfinance 0700.HK       (海外镜像, 补最后兜底)
     """
     code5 = ti.code.zfill(5)
@@ -1146,16 +1171,26 @@ def _kline_hk_chain(ti: TickerInfo, period: str, start: str, adjust: str) -> lis
     # ── 1. akshare 东财
     if ak:
         try:
-            df = _retry(lambda: ak.stock_hk_hist(symbol=code5, period=period, start_date=start, adjust=adjust), attempts=2)
+            provider = getattr(ak, "stock_hk_hist_em", None) or getattr(ak, "stock_hk_hist")
+            df = _retry(lambda: provider(symbol=code5, period=period, start_date=start, adjust=adjust), attempts=2)
             if df is not None and len(df) > 0:
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
+                errors.append("akshare-hk-em: no valid bars")
         except Exception as e:
             errors.append(f"akshare-hk-em: {type(e).__name__}: {str(e)[:80]}")
 
     # ── 2. akshare 新浪
     if ak:
         try:
-            df = _retry(lambda: ak.stock_hk_daily(symbol=code5, adjust="qfq" if adjust == "qfq" else ""), attempts=2)
+            provider = getattr(ak, "stock_hk_hist_sina", None)
+            if provider:
+                df = _retry(lambda: provider(symbol=code5, period=period, adjust=adjust), attempts=2)
+            elif period == "daily":
+                df = _retry(lambda: ak.stock_hk_daily(symbol=code5, adjust=adjust), attempts=2)
+            else:
+                df = None
             if df is not None and len(df) > 0:
                 # Sina 返回 date/open/high/low/close/volume/amount，归一到东财中文列
                 if start:
@@ -1167,7 +1202,10 @@ def _kline_hk_chain(ti: TickerInfo, period: str, start: str, adjust: str) -> lis
                         pass
                 rename = {"date": "日期", "open": "开盘", "close": "收盘", "high": "最高", "low": "最低", "volume": "成交量", "amount": "成交额"}
                 df = df.rename(columns=rename)
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
+                errors.append("akshare-hk-sina: no valid bars")
         except Exception as e:
             errors.append(f"akshare-hk-sina: {type(e).__name__}: {str(e)[:80]}")
 
@@ -1183,14 +1221,17 @@ def _kline_hk_chain(ti: TickerInfo, period: str, start: str, adjust: str) -> lis
                 # 归一列名到中文
                 rename = {"Date": "日期", "Open": "开盘", "Close": "收盘", "High": "最高", "Low": "最低", "Volume": "成交量"}
                 df = df.rename(columns=rename)
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
+                errors.append("yfinance-hk: no valid bars")
         except Exception as e:
             errors.append(f"yfinance-hk: {type(e).__name__}: {str(e)[:80]}")
 
     # ── 4. v2.13.7 · Yahoo Chart v8 HTTP fallback（Grok 验证源 · 零 Key）
     try:
         yf_code = f"{code5.lstrip('0') or '0'}.HK"
-        rows = _yahoo_v8_chart(yf_code, range_="2y")
+        rows = clean_kline_rows(_yahoo_v8_chart(yf_code, range_="2y"))
         if rows:
             return rows
     except Exception as e:
@@ -1242,11 +1283,11 @@ def _yahoo_v8_chart(symbol: str, range_: str = "2y") -> list[dict]:
                 continue
             rows.append({
                 "日期": _dt.fromtimestamp(ts).strftime("%Y-%m-%d"),
-                "开盘": opens[i] if i < len(opens) and opens[i] is not None else closes[i],
+                "开盘": opens[i] if i < len(opens) else None,
                 "收盘": closes[i],
-                "最高": highs[i] if i < len(highs) and highs[i] is not None else closes[i],
-                "最低": lows[i] if i < len(lows) and lows[i] is not None else closes[i],
-                "成交量": vols[i] if i < len(vols) and vols[i] is not None else 0,
+                "最高": highs[i] if i < len(highs) else None,
+                "最低": lows[i] if i < len(lows) else None,
+                "成交量": vols[i] if i < len(vols) else None,
             })
         return rows
     except Exception:
@@ -1263,18 +1304,22 @@ def _kline_us_chain(ti: TickerInfo) -> list[dict]:
             df = _retry(lambda: t.history(period="2y", interval="1d"), attempts=2)
             if df is not None and len(df) > 0:
                 df = df.reset_index()
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
         except Exception:
             pass
     if ak:
         try:
             df = ak.stock_us_hist(symbol=symbol, period="daily", start_date="20240101", adjust="qfq")
             if df is not None and len(df) > 0:
-                return df.to_dict("records")
+                rows = clean_kline_rows(df.to_dict("records"))
+                if rows:
+                    return rows
         except Exception:
             pass
     # v2.13.7 · Yahoo Chart v8 HTTP（绕开 yfinance cookie/crumb 机制，更稳）
-    rows = _yahoo_v8_chart(symbol, range_="2y")
+    rows = clean_kline_rows(_yahoo_v8_chart(symbol, range_="2y"))
     if rows:
         return rows
     if requests:
